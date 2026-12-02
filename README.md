@@ -1,0 +1,325 @@
+# websnap — web screenshot and PDF service
+
+Websnap is a small HTTP service that screenshots web pages and prints them
+to PDF, at desktop defaults or with real device emulation (named Playwright
+presets or a custom viewport). It exists for workflows that need to *see* a
+rendered page but cannot run a browser themselves: AI coding agents on
+browserless machines, CI pipelines checking layout regressions, chatops
+commands that answer with an image. Layout truth lives in the rendered
+page, not in the source — a button hidden by a responsive rule passes every
+structural check of the HTML/CSS and still ships invisible on phones. You
+`curl` a URL, save the PNG, and look at it (a vision model, a teammate, a
+diff tool).
+
+Design record: [`docs/design.md`](docs/design.md). An agent-facing usage
+skill lives in [`skill/SKILL.md`](skill/SKILL.md).
+
+## Setup
+
+Requires Node ≥ 22.
+
+```bash
+npm ci
+npx playwright install chromium   # ~150 MB, once
+```
+
+For a dev/test host that must stay browser-free, the unit tests run without
+one: `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci && npm test`. The
+browser-gated end-to-end tests skip with a printed reason there and run
+where a Chromium is installed.
+
+## Environment
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `8080` | Listen port. |
+| `WEBSNAP_TOKEN` | — | **Required.** Bearer token clients must present; the service refuses to start without it, so it never runs open. Generate one with `openssl rand -hex 32` and distribute it via an env file or secret store — never paste tokens into command lines, transcripts, or logs. |
+| `ALLOW_PRIVATE_ADDRESSES` | unset (`false`) | Set to `true` to allow private/LAN/link-local targets (e.g. internal dev servers). Loopback is never allowed, regardless of this flag. |
+
+Start: `WEBSNAP_TOKEN=<token> node src/main.js`
+
+**TLS:** the service speaks plain HTTP. Terminate TLS in front of it
+(reverse proxy, load balancer, platform router) — the bearer token must
+never cross an unencrypted hop.
+
+## Endpoints
+
+Every route requires `Authorization: Bearer $WEBSNAP_TOKEN`. Assume
+`export WEBSNAP_URL=http://your-host:8080` below.
+
+### `POST /screenshot`
+
+Body: `{url (required, http/https), device? | viewport?, full_page?, selector?,
+dark_mode?, wait_until? ("load"|"domcontentloaded"|"networkidle", default
+"load"), timeout_ms? (default 30000, max 120000), format? ("png"|"jpeg",
+default "png"), quality? (jpeg only, default 80), console? (bool)}`.
+`device` and `viewport` are mutually exclusive; so are `selector` and
+`full_page`. Errors are JSON `{error, detail}`: 400 validation, 401 token,
+404 selector not found, 413 body over 16 KB, 499 job cancelled (client
+disconnected), 502 navigation failure, 503 queue full, 504 job exceeded
+`timeout_ms`. `timeout_ms` bounds the **entire job** — navigation, selector
+wait, and capture — not just the initial load. Note that a navigation
+slower than `timeout_ms` reports **502 `navigation_failed`**, because the
+navigation's own timeout fires first; the 504 `timeout` is what bounds
+everything else. One page renders at a time;
+the queue holds 8 requests *including* the running one, so 7 can be waiting
+before the 503s start.
+
+Minimal:
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/"}' \
+  "$WEBSNAP_URL/screenshot" -o shot.png
+```
+
+Named device preset (see `GET /devices` for names) — this is where
+responsive bugs hide:
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/", "device": "iPhone 15"}' \
+  "$WEBSNAP_URL/screenshot" -o shot-mobile.png
+```
+
+Custom viewport with dark mode (use a custom width at a breakpoint edge,
+e.g. 479 and 480, to check both sides of a media query):
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/", "viewport": {"width": 390, "height": 844, "device_scale_factor": 3, "mobile": true, "touch": true}, "dark_mode": true}' \
+  "$WEBSNAP_URL/screenshot" -o shot-dark.png
+```
+
+Console capture — JSON with base64 image, console log, page errors, final
+URL, elapsed ms (decode the image with `base64 -d`):
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/", "console": true}' \
+  "$WEBSNAP_URL/screenshot" -o shot-with-console.json
+```
+
+### `POST /pdf`
+
+Body: `{url, format? (Letter|Legal|Tabloid|Ledger|A0–A5, default A4),
+print_background? (default true), timeout_ms?}` → PDF bytes. No
+`device`/`viewport` on `/pdf`: Playwright's PDF layout renders at print
+media and paper size, so emulation would be a silent no-op — the parameters
+are absent rather than decorative.
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/"}' \
+  "$WEBSNAP_URL/pdf" -o page.pdf
+```
+
+### `GET /health`
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" "$WEBSNAP_URL/health"
+# {"ok":true,"chromium":"131.0.6778.108"}
+```
+
+### `GET /devices`
+
+The device preset list (name, viewport, DPR, mobile, touch, user agent):
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" "$WEBSNAP_URL/devices"
+```
+
+## Deployment
+
+Docker (the Playwright base image ships a matching Chromium):
+
+```bash
+docker build -t websnap .
+# The Chromium sandbox needs user namespaces, which Docker's default
+# seccomp profile blocks — without this the container exits at launch.
+curl -sSLO https://raw.githubusercontent.com/microsoft/playwright/v1.65.1/utils/docker/seccomp_profile.json
+docker run --rm -p 8080:8080 --security-opt seccomp=seccomp_profile.json \
+  -e WEBSNAP_TOKEN=$(openssl rand -hex 32) websnap
+```
+
+Bare metal / VM: `npm ci`, `npx playwright install chromium --with-deps`,
+then run `node src/main.js` under any supervisor (systemd unit, `docker
+compose`, platform service) with `WEBSNAP_TOKEN` in its environment.
+Put TLS and optionally rate limiting in front of it; the service itself
+trusts the network it sits on apart from the token.
+
+## First-call smoke check
+
+After deploy: `GET /health` must answer `{"ok": true, ...}` (auth included),
+then take one real screenshot and check the file starts with the PNG magic:
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/"}' \
+  "$WEBSNAP_URL/screenshot" -o /tmp/smoke.png
+head -c8 /tmp/smoke.png | od -An -tx1   # expect: 89 50 4e 47 0d 0a 1a 0a
+```
+
+## Testing
+
+`npm test` runs everywhere: unit tests need no browser and no network
+beyond loopback. Browser-gated end-to-end tests (real Playwright against a
+local fixture page, including a redirect that must be refused) run on
+hosts with a usable Chromium and skip with a printed reason where none is
+installed. CI (`.github/workflows/ci.yml`) installs Chromium so the whole
+suite runs on every push.
+
+## Security posture
+
+Websnap renders pages you don't control, so the threat to model is **the
+pages being rendered**, not only the caller holding the token: a rendered
+page can try timed navigations, popups, auto-submitted forms, WebSocket
+handshakes, and redirect chains toward internal addresses.
+
+**Safety comes from placement first; the in-app policy is defence in depth.**
+SSRF is only worth anything if there is something private to reach. Run
+websnap on a host whose loopback and private network hold nothing it must
+protect — a dedicated host or VM where nothing else listens and no private
+service is routable. websnap verifies the loopback part of that assumption
+instead of trusting it:
+
+- **Startup placement check:** at launch, websnap reads `/proc/net/tcp` and
+  `/proc/net/tcp6` and **refuses to start** if any socket other than its own
+  port is LISTENing on a loopback or wildcard address — exactly the
+  colocated services a rendered page could reach. The failure names the
+  offending address and port; `WEBSNAP_ALLOW_LOCAL_LISTENERS=1` accepts the
+  risk deliberately, with a warning. Non-Linux hosts log a warning and
+  continue. Startup also warns when `ALLOW_PRIVATE_ADDRESSES=true` is set.
+
+Everything below is defence in depth — aimed at a rendered page probing
+for something the placement already says is not there:
+
+- The token is required on every route; a missing `WEBSNAP_TOKEN` at launch
+  means the process refuses to start, so it never runs open.
+- **In-process egress proxy:** with a policy wired (the default `main.js`
+  does), every HTTP(S) request any page issues — main-frame navigations,
+  every redirect hop, popups, form posts, subresources — is fetched by the
+  service itself, and only after its target URL passes the address policy.
+  Blocked targets are never contacted, open versus closed ports on them are
+  indistinguishable (no internal port-scanning oracle), and the
+  proxy-recorded landing URL — not the address bar, which `pushState` can
+  fake — is re-checked before any bytes are returned. Redirect chains are
+  followed inside the proxy (capped at 10 hops, RFC 7231 method handling so
+  POSTs never double-fire, headers replaced per hop so credentials never
+  cross origins). Every proxied fetch sends `accept-encoding: identity`, so
+  the 128 MiB response cap cannot be defeated by compression, hop bodies
+  are checked and disposed, and only main-frame navigations affect error
+  mapping and the landing check — a blocked iframe or popup cannot change
+  the job's answer.
+- **WebSocket handshakes from pages and iframes are routed too:**
+  `context.routeWebSocket` policy-checks every `ws://` / `wss://` target
+  before the handshake is relayed; a refused one is closed locally (code
+  1008) and never reaches its server. Connections opened from **Worker
+  contexts are not interceptable** by Playwright's route layer — service
+  workers are blocked outright, and for the rest the coverage is placement
+  and the egress-filter guidance below, not the in-app check.
+- **Loopback is never allowed for HTTP(S) egress, in any spelling.**
+  `127.0.0.0/8`, `::1`, `0.0.0.0/8`, `localhost` and every `*.localhost` /
+  trailing-dot form (which Chromium itself resolves to loopback, RFC 6761),
+  and every IPv6 spelling that embeds a private or loopback v4 (v4-mapped,
+  deprecated v4-compatible, 6to4, NAT64) are refused regardless of
+  configuration. Unresolvable names fail closed. `ALLOW_PRIVATE_ADDRESSES=true`
+  lifts exactly the private LAN and link-local ranges — needed to screenshot
+  internal dev servers — never loopback. **Read the allowPrivate warning
+  under "What this is not" before enabling it.**
+- **WebRTC UDP is disabled by a launch flag** — the one browser channel that
+  never enters any HTTP layer: `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`
+  (a regression test asserts a loopback STUN listener receives zero
+  packets). That is a flag, not the proxy; do not build a stronger claim on
+  it.
+- **The Chromium sandbox is on** (`chromiumSandbox: true`; Playwright's
+  default is an unsandboxed browser), popups are closed as they open, a
+  dead browser is relaunched automatically, and `timeout_ms` bounds the
+  entire job — context setup included — with a hard deadline that also
+  cancels work when the client disconnects, without leaking the browser or
+  context if it fires during setup. Render memory is bounded three ways:
+  the response cap above, device-pixel and full-page budgets (the document
+  width and height are measured and the capture is clipped to the measured
+  size, so a page that grows after the check cannot exceed the budget), and
+  an unhandled rejection logs and exits so the supervisor restarts cleanly.
+  **The response cap bounds what a page may render, not transient fetch
+  memory:** the proxy fetch buffers a body before it can be refused, so an
+  honest 2 GiB `content-length` briefly costs ~2 GiB — and a body with no
+  declared length is not size-capped at all. **Compression amplifies this**:
+  every proxied fetch asks for `accept-encoding: identity`, but servers that
+  ignore it decode inside the fetch, so a 1 MB gzip can briefly cost 1–2 GB.
+  An overload crashes the process and the supervisor restarts it; on a
+  memory-limited host put a cgroup or container limit under websnap.
+  The startup placement check runs **once, at launch** — it is not a
+  monitor, and it only sees loopback and wildcard listeners, not other
+  interfaces. The Dockerfile pins the base image by digest and runs as a
+  non-root user.
+- **What this is not:** a hard network isolation guarantee. A DNS answer can
+  still change between the proxy's policy check and its own fetch (both go
+  through the host resolver, so the window is in-process and tiny, but not
+  zero); CORS preflight OPTIONS requests never leave the browser while
+  route interception is active (Playwright answers them locally), so
+  non-simple cross-site requests — DELETEs, PUTs, JSON POSTs — reach servers
+  unpreflighted; redirect chains followed inside the proxy are invisible to
+  Chromium, so a console-mode `final_url` reflects the address bar, not
+  necessarily the true landing page (the proxy-recorded landing URL is what
+  the policy re-checks); there is no auth rate limiting; and `/health`
+  reports the exact Chromium version to token holders.
+
+  **If you set `ALLOW_PRIVATE_ADDRESSES=true`, assume any page you render
+  can write to your LAN.** The flag lifts the refusal on private ranges, and
+  the preflight residual above removes the browser's own cross-site-write
+  guard from the picture: a rendered page can issue DELETE/PUT/JSON-POST
+  requests to LAN services that rely on CORS preflight to block cross-site
+  writes. Only enable it on networks where the websnap host is already
+  trusted to talk to every service, and never rely on preflight as your
+  only protection there.
+
+  **On a host where private services ARE reachable, do not rely on the
+  in-app policy alone** — put a real egress filter under websnap. Either an
+  nftables ruleset matched to the websnap user (drop new outbound
+  connections from its uid to loopback, RFC 1918, CGNAT `100.64.0.0/10`,
+  link-local and ULA ranges, TCP and UDP alike — `skuid` matches in the
+  output chain), or an external egress proxy that resolves, checks, and
+  connects to the checked IP (Stripe's Smokescreen is the reference
+  design). Do not expose the service to an untrusted network, and
+  terminate TLS in front of it.
+
+### Sprite deployment notes
+
+The reference deployment is a dedicated sprite: websnap is the only managed
+service on the machine, the sprite service manager restarts it on any crash
+(~2 s to healthy), the bearer token lives in a mode-600 env file sourced by
+the service wrapper, and `ALLOW_PRIVATE_ADDRESSES` is unset — screenshots go
+to public URLs. The host also runs other interactive sessions with their own
+loopback listeners, so this deployment deliberately sets
+`WEBSNAP_ALLOW_LOCAL_LISTENERS=1`: the startup self-check then warns about
+colocated listeners instead of refusing to start (out of the box it refuses).
+The in-app policy still refuses loopback addresses on every request either
+way. One
+placement nuance, stated plainly: the in-app policy is not a hard barrier —
+Worker-context WebSockets and the DNS-rebinding window can reach private
+addresses that the policy refuses. If the host's private network carries
+anything that matters (some hosting platforms run their own services
+there), make the placement claim true by construction: a uid-matched
+firewall rule that drops everything to the private ranges except DNS.
+If a development server ever needs capturing, use its public URL,
+not the private-address flag.
+
+## History
+
+This repository was exported from a private development repository at
+publication (2026-12); its commit history starts fresh there. The full
+development, review, and deployment records are kept in the maintainer's
+private archive. The security-review rounds under `reviews/` are published
+here with deployment-host details removed.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

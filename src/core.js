@@ -1,0 +1,575 @@
+import { chromium as playwrightChromium } from 'playwright'
+import { WebsnapError } from './errors.js'
+import { createQueue } from './queue.js'
+import { buildShotPlan, buildPdfPlan } from './plan.js'
+import { MAX_DEVICE_PIXELS } from './validate.js'
+
+let probePromise = null
+
+// Redirect statuses the proxy follows at all. Anything else a server sends
+// (300, 304, 305, …) is delivered to the browser as a final response, the
+// way a browser treats it.
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+// route.fetch buffers the whole response body in Node before it is
+// fulfilled — a huge subresource would balloon RSS (round-2 review R2-1).
+// Oversized responses (by content-length) are dropped instead; the page
+// renders without them. Length-unknown (chunked) bodies pass through — the
+// documented residual; the guard there is the crash-exit backstop in
+// main.js plus the supervisor restart, with identity encoding (R3-1)
+// making the declared length honest for compressed responses.
+const MAX_RESPONSE_BYTES = 128 * 1024 * 1024
+
+// Launch-and-close probe: returns the Chromium version, or null when no
+// usable browser exists on this host. Cached module-level so repeated
+// browser-gated checks do not relaunch.
+export function probeChromium() {
+  if (probePromise === null) {
+    probePromise = (async () => {
+      try {
+        const browser = await playwrightChromium.launch({
+          chromiumSandbox: true,
+          args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+        })
+        const version = browser.version()
+        await browser.close()
+        return version
+      } catch (err) {
+        // Distinguish the two skip reasons: a missing browser vs a browser
+        // that cannot launch with the required sandbox config.
+        console.error(`probe: Chromium launch failed (sandbox/WebRTC flags): ${String(err?.message ?? err)}`)
+        return null
+      }
+    })()
+  }
+  return probePromise
+}
+
+// policy (wired in main.js): { assertUrl(url) }, async, throwing
+// WebsnapError on refusal (an assertIp hook was removed with the
+// unimplementable serverAddr check — the policy is URL-level, and the
+// residual rebinding window is documented in the README). Enforcement is
+// request-level: every request any page in the context issues — navigations,
+// redirects, popups, form posts, subresources — is resolved and checked in
+// a context.route handler BEFORE it is sent (WebSocket handshakes in a
+// routeWebSocket handler); blocked requests are aborted, so the internal
+// target never sees them.
+export function createCore({ chromium, policy } = {}) {
+  const engine = chromium ?? playwrightChromium
+  const queue = createQueue({ capacity: 8 })
+  let browser = null
+  let stopped = false
+
+  // A browser that crashed or was killed must not take the service down
+  // with it: the handle is dropped on disconnect and the next job relaunches
+  // (the queue serializes jobs, so there is no concurrent relaunch).
+  // A launch is slow to repeat and races when a dead-lined job's late
+  // recovery overlaps the next job: concurrent callers share the in-flight
+  // launch promise instead of racing a second browser (R3-5).
+  let launchPromise = null
+  async function ensureBrowser() {
+    if (stopped) throw new WebsnapError('not_started', 500, null)
+    if (browser !== null && browser.isConnected()) return
+    if (launchPromise === null) {
+      launchPromise = engine
+        .launch({
+          chromiumSandbox: true,
+          // WebRTC is UDP and never enters the HTTP interception/proxy layer:
+          // without this flag a rendered page can STUN-probe internal UDP
+          // services (round-2 review R2-2). The policy disables all UDP that
+          // does not go through a proxy — and there is no UDP proxy here.
+          args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+        })
+        .then(async (b) => {
+          if (stopped) {
+            await b.close().catch(() => {})
+            throw new WebsnapError('not_started', 500, null)
+          }
+          b.on('disconnected', () => {
+            if (browser === b) browser = null
+          })
+          browser = b
+          return b
+        })
+        .finally(() => {
+          launchPromise = null
+        })
+    }
+    return launchPromise
+  }
+
+  return {
+    async start() {
+      stopped = false
+      await ensureBrowser()
+    },
+
+    async stop() {
+      stopped = true
+      if (browser !== null) {
+        const b = browser
+        browser = null
+        await b.close()
+      }
+    },
+
+    health() {
+      const connected = browser !== null && browser.isConnected()
+      return { ok: connected, chromium: connected ? browser.version() : null }
+    },
+
+    screenshot(req, opts) {
+      return queue.run(() => screenshotJob(req, opts?.signal))
+    },
+
+    pdf(req, opts) {
+      return queue.run(() => pdfJob(req, opts?.signal))
+    },
+  }
+
+  async function newPage(contextOptions, guards) {
+    await ensureBrowser()
+    if (browser === null) {
+      throw new WebsnapError('not_started', 500, null)
+    }
+    // serviceWorkers: 'block' — a service worker is a persistent,
+    // page-surviving execution context that neither context.route nor
+    // routeWebSocket intercepts; blocking it removes that whole class
+    // (round-4 R4-C).
+    const context = await browser.newContext({ ...contextOptions, serviceWorkers: 'block' })
+    // R5-3: anything failing after the context exists (route registration,
+    // page creation) must not leak it — the caller only sees {context, page}
+    // on success, so the failure path closes here.
+    try {
+      let mainPage = null
+      if (policy !== undefined) {
+      // In-process egress proxy. Chromium follows server-side redirects
+      // BELOW the interception layer (verified against Playwright 1.65 /
+      // headless-shell: no hop after a continued or fulfilled request ever
+      // re-enters the route), so the handler fetches every request itself,
+      // policy-checking the target and every redirect hop's Location BEFORE
+      // it is fetched, and fulfills only the final response. Redirect hop
+      // hygiene mirrors browser semantics (per RFC 7231 + fetch): only POST
+      // converts to GET on 301/302 (303 always GET, dropping the body),
+      // credentials (Authorization/Cookie) do not cross origins, and only
+      // 301/302/303/307/308 are followed at all. Only NAVIGATION aborts are
+      // recorded for error mapping, so a blocked subresource cannot change
+      // a job's error class.
+      await context.route('**', async (route) => {
+        // The handler must NEVER throw: with the crash-exit backstop (R3-8)
+        // an exception escaping a per-request handler is a whole-service
+        // crash. Any error — even from Playwright's own objects — degrades
+        // to aborting this one request (round-4).
+        const safeAbort = async () => {
+          try {
+            await route.abort()
+          } catch {
+            // Already handled (e.g. the fulfill raced a target close) —
+            // never let a double-handle rejection escape the handler.
+          }
+        }
+        try {
+          const request = route.request()
+          // R3-6: isNavigationRequest() is true for iframe and popup
+          // navigations too. Only the MAIN FRAME's navigations may map a
+          // refusal to blocked_address or update the landing URL — a blocked
+          // subframe must not change the job's error class, and a popup's
+          // URL must not replace the one the post-capture re-check validates.
+          // Frame identity comes from the REQUEST (route.frame() does not
+          // exist on Playwright's Route — verified against the pinned
+          // source and on the sprite); requests without a frame (service
+          // workers) are never the main frame.
+          let requestFrame = null
+          try {
+            requestFrame = request.frame()
+          } catch {
+            // Service-worker requests have no associated frame.
+          }
+          const isMainFrame = mainPage !== null && requestFrame === mainPage.mainFrame()
+          const isNavigation = request.isNavigationRequest() && isMainFrame
+          const recordBlocked = (blockedUrl) => {
+            if (isNavigation) guards.blocked.push(blockedUrl)
+          }
+          const target = request.url()
+          let url = target
+          let method = request.method()
+          let headers = { ...request.headers() }
+          // R3-1: route.fetch buffers the DECODED body while content-length
+          // holds the compressed size, so a gzip bomb passed the 128 MiB cap.
+          // With identity encoding the declared length is the real one.
+          headers['accept-encoding'] = 'identity'
+          let postData = request.postDataBuffer() ?? undefined
+        try {
+          try {
+            await policy.assertUrl(url)
+          } catch {
+            recordBlocked(url)
+            await safeAbort()
+            return
+          }
+          let response = await route.fetch({ url, method, headers, postData, maxRedirects: 0, timeout: guards.fetchTimeoutMs })
+          for (let hop = 0; ; hop++) {
+            const status = response.status()
+            const location = REDIRECT_STATUSES.has(status) ? response.headers()['location'] : undefined
+            if (location == null) {
+              // R3-3: only a valid finite integer length is knowable — a
+              // missing, garbage or negative content-length is an
+              // unknown-length body and passes (documented residual).
+              // Note: NO content-encoding refusal here — route.fetch has
+              // already downloaded and decoded the body before this check
+              // runs, so refusing encoded responses bounds nothing and only
+              // breaks ordinary pages (round-5 R5-1). The identity request
+              // stays (honest servers declare truthful lengths); the
+              // compression amplifier is a documented memory residual.
+              const declared = Number(response.headers()['content-length'])
+              if (Number.isInteger(declared) && declared > MAX_RESPONSE_BYTES) {
+                await safeAbort()
+                await response.dispose?.()
+                return
+              }
+              if (isNavigation) guards.landingUrl = url
+              // R4-H: the buffered body is freed even if fulfillment
+              // fails — a throw here must not leak it.
+              try {
+                await route.fulfill({ response })
+              } finally {
+                await response.dispose?.().catch(() => {})
+              }
+              return
+            }
+            // A redirect response: only its status and Location are ever
+            // used, so its buffered body is freed immediately, and it is
+            // size-checked like any other response before the hop is
+            // followed (R3-2/R3-3).
+            await response.dispose?.()
+            {
+              const declared = Number(response.headers()['content-length'])
+              if (Number.isInteger(declared) && declared > MAX_RESPONSE_BYTES) {
+                await safeAbort()
+                return
+              }
+            }
+            if (hop >= 10) {
+              // A chain longer than we will follow: refuse rather than let
+              // Chromium follow the rest below interception.
+              await safeAbort()
+              return
+            }
+            const next = new URL(location, url).toString()
+            try {
+              await policy.assertUrl(next)
+            } catch {
+              recordBlocked(next)
+              await safeAbort()
+              return
+            }
+            const crossOrigin = new URL(next).origin !== new URL(url).origin
+            let hopMethod = method
+            let hopData = postData
+            const hopHeaders = { ...headers }
+            if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
+              hopMethod = 'GET'
+              // route.fetch falls back to the ORIGINAL body unless an empty
+              // one is passed explicitly (verified in the pinned source).
+              hopData = Buffer.alloc(0)
+              for (const h of ['content-length', 'content-type', 'content-encoding']) delete hopHeaders[h]
+            }
+            if (crossOrigin) {
+              for (const h of ['authorization', 'cookie', 'proxy-authorization']) delete hopHeaders[h]
+            }
+            url = next
+            method = hopMethod
+            postData = hopData
+            headers = hopHeaders
+            response = await route.fetch({ url, method, headers, postData, maxRedirects: 0, timeout: guards.fetchTimeoutMs })
+          }
+        } catch {
+          // A fetch failure on an allowed URL (unreachable, TLS): abort so
+          // the page sees a failed request; goto maps it to 502.
+          await safeAbort()
+        }
+        } catch {
+          // The never-throw boundary (round-4): anything unexpected — a
+          // broken request object, an API surprise — degrades to aborting
+          // this one request instead of escaping as an unhandled rejection,
+          // which the crash-exit backstop would turn into a service crash.
+          await safeAbort()
+        }
+      })
+      // R3-4: WebSocket handshakes never enter context.route — the one
+      // request class that bypassed the policy entirely. They get their own
+      // route: the target is policy-checked before the handshake is relayed,
+      // so a refused ws:// or wss:// address is closed locally (code 1008)
+      // and never reaches its server. Allowed targets relay transparently.
+      await context.routeWebSocket('**', async (ws) => {
+        try {
+          await policy.assertUrl(ws.url())
+        } catch {
+          await ws.close({ code: 1008, reason: 'blocked by address policy' })
+          return
+        }
+        await ws.connectToServer()
+      })
+    }
+    const page = await context.newPage()
+      mainPage = page
+      // Popups make requests too (their context route covers them); closing
+      // them immediately also keeps no orphan pages holding resources.
+      page.on('popup', (p) => {
+        p.close().catch(() => {})
+      })
+      return { context, page }
+    } catch (err) {
+      await context.close().catch(() => {})
+      throw err
+    }
+  }
+
+  // The URL the rendered content actually came from is judged twice — after
+  // goto and after capture. Proxied redirects fulfill at the original
+  // request URL, so page.url() can lag the truth: the handler records the
+  // final fetched URL of navigations (guards.landingUrl) and that is the
+  // authoritative landing URL; page.url() is checked alongside it for what
+  // a post-load JavaScript navigation leaves in the address bar.
+  function assertLandingUrl(page, guards) {
+    if (policy === undefined) return
+    return policy.assertUrl(guards.landingUrl ?? page.url())
+  }
+
+  async function gotoOr502(page, req, gotoOptions, guards) {
+    try {
+      return await page.goto(req.url, gotoOptions)
+    } catch {
+      if (guards.blocked.length > 0) {
+        // A policy abort stopped the navigation before it was sent.
+        throw new WebsnapError('blocked_address', 400, { url: req.url })
+      }
+      // Any navigation failure — DNS, timeout, TLS — is a bad gateway from
+      // this service's point of view.
+      throw new WebsnapError('navigation_failed', 502, { url: req.url })
+    }
+  }
+
+  // One job-wide deadline: timeout_ms bounds the entire job — navigation,
+  // selector wait, and capture — plus a fixed 1s grace so a phase that is
+  // about to report its own specific error (404 selector_not_found, 502
+  // navigation_failed) wins the race. A client abort (its signal) cancels
+  // the same way. Either way the context close in the caller's finally stops
+  // in-flight page work.
+  async function runBounded(req, signal, workFactory) {
+    let timer = null
+    let onAbort = null
+    // Shared job state: the work registers its context the moment it exists
+    // and reads state.settled to notice it resolved late; runBounded closes
+    // the registered context when the deadline or an abort wins the race,
+    // so the abandoned render stops immediately instead of outliving its
+    // queue slot (round-4 R4-B).
+    const state = { settled: false, context: null }
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new WebsnapError('timeout', 504, { timeout_ms: req.timeout_ms }))
+      }, req.timeout_ms + 1000)
+    })
+    const aborts = new Promise((_, reject) => {
+      if (signal?.aborted) {
+        reject(new WebsnapError('cancelled', 499, null))
+        return
+      }
+      if (signal) {
+        onAbort = () => reject(new WebsnapError('cancelled', 499, null))
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+    })
+    let workWon = false
+    const running = workFactory(state)
+    // If the race is settled by the deadline or an abort, the abandoned
+    // work promise still rejects later (context close) — keep it handled.
+    running.catch(() => {})
+    try {
+      return await Promise.race([running.then((value) => {
+        workWon = true
+        return value
+      }), deadline, aborts])
+    } finally {
+      state.settled = true
+      if (!workWon && state.context !== null) {
+        // The deadline or a client abort answered the caller: close the
+        // abandoned work's context NOW — goto, screenshot and pdf stop
+        // in flight instead of running to completion on their own.
+        await state.context.close().catch(() => {})
+      }
+      clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  async function screenshotJob(req, signal) {
+    const plan = buildShotPlan(req)
+    const startedAt = Date.now()
+    const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
+    // Context setup sits INSIDE the bounded window: a hung launch or context
+    // creation is cut off by the same deadline as everything else (R2-10).
+    // The work owns its context lifecycle: if the deadline settles first,
+    // the outer finally has already run, so anything the abandoned work
+    // resolves late must be torn down by the work itself (R3-5).
+    return await runBounded(req, signal, async (state) => {
+      let created
+      try {
+        created = await newPage(plan.contextOptions, guards)
+      } catch (err) {
+        // A setup failure outside the page (route registration, page
+        // creation) is a server-side capture failure, not a client error
+        // (R5-3 path: the context is closed inside newPage).
+        if (err instanceof WebsnapError) throw err
+        throw new WebsnapError('capture_failed', 502, null)
+      }
+      if (state.settled) {
+        // The job already answered its caller (deadline or abort): close
+        // the late context and never touch the page again.
+        await created.context.close().catch(() => {})
+        throw new WebsnapError('cancelled', 499, null)
+      }
+      const context = created.context
+      state.context = context
+      const { page } = created
+      try {
+      let logs = null
+      let pageErrors = null
+      if (plan.captureConsole) {
+        logs = []
+        pageErrors = []
+        page.on('console', (m) => logs.push({ type: m.type(), text: m.text() }))
+        page.on('pageerror', (e) => pageErrors.push(String(e)))
+      }
+      const response = await gotoOr502(page, req, plan.gotoOptions, guards)
+      await assertLandingUrl(page, guards)
+      // R4-G: capture_failed is for interruptions DURING the capture — an
+      // earlier aborted navigation must not claim a later selector error.
+      guards.blocked.length = 0
+
+      if (plan.screenshotOptions.fullPage) {
+        // A full-page capture rasters the document size x DPR^2 device
+        // pixels, and the page controls BOTH dimensions (round-2 R2-7: a
+        // 16000-wide document passed a viewport-width budget). Measure both,
+        // refuse over-budget pages, and pin the capture to the measured size
+        // with an explicit clip — a page that keeps growing after the check
+        // cannot raster more pixels than were budgeted (round-3 R3-7).
+        const measured = await page.evaluate(() => {
+          const doc = document.documentElement
+          const body = document.body
+          return {
+            width: Math.max(doc ? doc.scrollWidth : 0, body ? body.scrollWidth : 0),
+            height: Math.max(doc ? doc.scrollHeight : 0, body ? body.scrollHeight : 0),
+          }
+        })
+        const width = Math.max(measured.width, plan.contextOptions.viewport.width)
+        const height = Math.max(measured.height, 1)
+        const dpr = plan.contextOptions.deviceScaleFactor ?? 1
+        if (width * height * dpr * dpr > MAX_DEVICE_PIXELS) {
+          throw new WebsnapError('capture_too_large', 400, { max_device_pixels: MAX_DEVICE_PIXELS })
+        }
+        plan.screenshotOptions = {
+          ...plan.screenshotOptions,
+          // fullPage STAYS true: with fullPage false the screenshotter trims
+          // the clip to the viewport and the capture comes back viewport-sized
+          // (round-4 R4-A). With fullPage true, the clip bounds the full-page
+          // shot to the measured size.
+          clip: { x: 0, y: 0, width, height },
+        }
+      }
+
+      let image
+      if (plan.selector !== null) {
+        try {
+          const options = { timeout: req.timeout_ms, type: plan.screenshotOptions.type }
+          if (plan.screenshotOptions.quality !== undefined) {
+            options.quality = plan.screenshotOptions.quality
+          }
+          image = await page.locator(plan.selector).screenshot(options)
+        } catch (err) {
+          // Phase-scoped: only selector-phase timeouts are 404; everything
+          // else about the selector (syntax, not attached) is a 400.
+          if (err.name === 'TimeoutError') {
+            throw new WebsnapError('selector_not_found', 404, { selector: plan.selector })
+          }
+          // A policy abort interrupted the in-flight capture — a mid-capture
+          // self-navigation to a blocked URL, aborted at the proxy, tears down
+          // the selector capture with a non-timeout error. The selector was
+          // fine; the capture was not. 502, not a client error (R3-10).
+          if (guards.blocked.length > 0) {
+            throw new WebsnapError('capture_failed', 502, null)
+          }
+          throw new WebsnapError('invalid_selector', 400, { selector: plan.selector })
+        }
+      } else {
+        try {
+          image = await page.screenshot(plan.screenshotOptions)
+        } catch (err) {
+          // A raw capture failure — often a self-navigation the policy
+          // aborted mid-shot, or a page that tore itself down. No bytes were
+          // produced; shape it as 502, not an unstructured 500.
+          if (err instanceof WebsnapError) throw err
+          throw new WebsnapError('capture_failed', 502, null)
+        }
+      }
+
+      await assertLandingUrl(page, guards)
+
+      if (!plan.captureConsole) {
+        return image
+      }
+      return {
+        image: image.toString('base64'),
+        console: logs,
+        page_errors: pageErrors,
+        final_url: page.url(),
+        elapsed_ms: Date.now() - startedAt,
+      }
+      } finally {
+        await context.close().catch(() => {})
+      }
+    })
+  }
+
+  async function pdfJob(req, signal) {
+    const plan = buildPdfPlan(req)
+    const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
+    // Same ownership rule as screenshotJob (R3-5): the work tears down its
+    // own context, including one that resolves after the job has answered;
+    // runBounded closes it at deadline/abort time (R4-B).
+    return await runBounded(req, signal, async (state) => {
+      let created
+      try {
+        created = await newPage(plan.contextOptions, guards)
+      } catch (err) {
+        // A setup failure outside the page (route registration, page
+        // creation) is a server-side capture failure, not a client error
+        // (R5-3 path: the context is closed inside newPage).
+        if (err instanceof WebsnapError) throw err
+        throw new WebsnapError('capture_failed', 502, null)
+      }
+      if (state.settled) {
+        await created.context.close().catch(() => {})
+        throw new WebsnapError('cancelled', 499, null)
+      }
+      const context = created.context
+      state.context = context
+      const { page } = created
+      try {
+        const response = await gotoOr502(page, req, plan.gotoOptions, guards)
+        await assertLandingUrl(page, guards)
+        let doc
+        try {
+          doc = await page.pdf(plan.pdfOptions)
+        } catch (err) {
+          if (err instanceof WebsnapError) throw err
+          throw new WebsnapError('capture_failed', 502, null)
+        }
+        await assertLandingUrl(page, guards)
+        return doc
+      } finally {
+        await context.close().catch(() => {})
+      }
+    })
+  }
+}

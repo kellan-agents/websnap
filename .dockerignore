@@ -1,0 +1,9 @@
+node_modules
+test
+docs
+skill
+.github
+.git
+*.md
+Dockerfile
+.dockerignore

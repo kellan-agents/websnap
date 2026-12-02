@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege: this workflow only needs to read the repo.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # Actions pinned by commit SHA (mutable-tag hardening from the security
+      # review); the comments name the tags they were resolved from.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: npm ci
+      # Installs Chromium with system deps so the browser-gated tests can run.
+      - run: npx playwright install chromium --with-deps
+      # Ubuntu's AppArmor restricts unprivileged user namespaces, which the
+      # Chromium sandbox needs — without this every browser test SKIPS and
+      # the suite goes hollow-green (round-4 finding).
+      - name: Enable user namespaces for the Chromium sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The gate: browser tests must RUN. Any skip fails the job, so a broken
+      # browser setup can never again pass silently behind a green check.
+      - name: Test (fails if any test skips)
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee /tmp/test-output.log
+          SKIPPED=$(grep -oE "skipped [0-9]+" /tmp/test-output.log | awk '{s+=$2} END {print s+0}')
+          if [ "$SKIPPED" -ne 0 ]; then
+            echo "::error::browser-gated tests must run in CI, not skip (skipped=$SKIPPED)"
+            exit 1
+          fi
