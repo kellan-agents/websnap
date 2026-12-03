@@ -51,7 +51,8 @@ Every route requires `Authorization: Bearer $WEBSNAP_TOKEN`. Assume
 
 Body: `{url (required, http/https), device? | viewport?, full_page?, selector?,
 dark_mode?, wait_until? ("load"|"domcontentloaded"|"networkidle", default
-"load"), timeout_ms? (default 30000, max 120000), format? ("png"|"jpeg",
+"load"), timeout_ms? (default 30000, max 120000), settle_ms? (default 0, max
+60000, must be < timeout_ms), format? ("png"|"jpeg",
 default "png"), quality? (jpeg only, default 80), console? (bool)}`.
 `device` and `viewport` are mutually exclusive; so are `selector` and
 `full_page`. Errors are JSON `{error, detail}`: 400 validation, 401 token,
@@ -61,7 +62,11 @@ disconnected), 502 navigation failure, 503 queue full, 504 job exceeded
 wait, and capture — not just the initial load. Note that a navigation
 slower than `timeout_ms` reports **502 `navigation_failed`**, because the
 navigation's own timeout fires first; the 504 `timeout` is what bounds
-everything else. One page renders at a time;
+everything else. `settle_ms` adds a fixed wait **after** load (after the
+selector is found, in selector captures) and before the screenshot — for
+pages whose content develops over time (animations, generative art). It
+runs inside the same `timeout_ms` budget, so it must be less than
+`timeout_ms`. One page renders at a time;
 the queue holds 8 requests *including* the running one, so 7 can be waiting
 before the 503s start.
 

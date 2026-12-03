@@ -46,6 +46,21 @@ test('gotoOptions mirrors wait_until and timeout_ms', () => {
   assert.deepEqual(plan.gotoOptions, { waitUntil: 'networkidle', timeout: 5000 })
 })
 
+test('plain plan carries settleMs from settle_ms', () => {
+  const plan = buildShotPlan(shot({ url, settle_ms: 5000, timeout_ms: 6000 }))
+  assert.equal(plan.settleMs, 5000)
+})
+
+test('settleMs defaults to zero when absent', () => {
+  const plan = buildShotPlan(shot({ url }))
+  assert.equal(plan.settleMs, 0)
+})
+
+test('selector plans carry settleMs too', () => {
+  const plan = buildShotPlan(shot({ url, selector: 'a', settle_ms: 2000, timeout_ms: 3000 }))
+  assert.equal(plan.settleMs, 2000)
+})
+
 test('jpeg screenshots carry quality; png screenshots have none', () => {
   const jpeg = buildShotPlan(shot({ url, format: 'jpeg', quality: 75 }))
   assert.deepEqual(jpeg.screenshotOptions, { fullPage: false, type: 'jpeg', quality: 75 })

@@ -96,12 +96,19 @@ function fakeChromium(overrides = {}) {
       return Buffer.from('%PDF-fake')
     },
     locator: (sel) => ({
+      waitFor: async (opts) => {
+        if (overrides.locatorWaitFor) return overrides.locatorWaitFor(sel, opts)
+      },
       screenshot: async (opts) => {
         if (overrides.locatorScreenshot) return overrides.locatorScreenshot(sel, opts)
         return Buffer.from('fakepng-element')
       },
     }),
     url: () => (typeof overrides.finalUrl === 'function' ? overrides.finalUrl() : (overrides.finalUrl ?? 'https://example.com/final')),
+    waitForTimeout: async (ms) => {
+      calls.waitForTimeout = calls.waitForTimeout || []
+      calls.waitForTimeout.push(ms)
+    },
     evaluate: async (fn) => (overrides.evaluate ? overrides.evaluate(fn) : { width: 100, height: 100 }),
   }
   return {
@@ -178,6 +185,17 @@ test('goto failure surfaces as 502 navigation_failed', async () => {
   await assertRejectsWith(core.screenshot(shot({ url })), { code: 'navigation_failed', status: 502 })
 })
 
+test('a timeout waiting for the selector is 404 selector_not_found', async () => {
+  const { core } = await makeCore({
+    locatorWaitFor: () => {
+      const err = new Error('locator wait timeout')
+      err.name = 'TimeoutError'
+      return Promise.reject(err)
+    },
+  })
+  await assertRejectsWith(core.screenshot(shot({ url, selector: '#missing' })), { code: 'selector_not_found', status: 404 })
+})
+
 test('a timeout on the selector screenshot is 404 selector_not_found', async () => {
   const { core } = await makeCore({
     locatorScreenshot: () => {
@@ -187,6 +205,26 @@ test('a timeout on the selector screenshot is 404 selector_not_found', async () 
     },
   })
   await assertRejectsWith(core.screenshot(shot({ url, selector: '#missing' })), { code: 'selector_not_found', status: 404 })
+})
+
+test('settle_ms waits before the capture in the plain flow', async () => {
+  const { core, fake } = await makeCore()
+  await core.screenshot(shot({ url, settle_ms: 2000, timeout_ms: 20000 }))
+  assert.deepEqual(fake.calls.waitForTimeout, [2000])
+  assert.equal(fake.calls.screenshot.length, 1, 'capture still runs after the settle')
+})
+
+test('settle_ms waits in the selector flow after the selector is found', async () => {
+  const { core, fake } = await makeCore()
+  await core.screenshot(shot({ url, selector: '#hero', settle_ms: 1500, timeout_ms: 20000 }))
+  assert.deepEqual(fake.calls.waitForTimeout, [1500])
+  assert.equal(fake.calls.screenshot.length, 0, 'element capture, not page capture')
+})
+
+test('no settle happens when settle_ms is absent', async () => {
+  const { core, fake } = await makeCore()
+  await core.screenshot(shot({ url }))
+  assert.deepEqual(fake.calls.waitForTimeout ?? [], [])
 })
 
 test('a non-timeout selector error is 400 invalid_selector', async () => {

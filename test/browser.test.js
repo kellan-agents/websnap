@@ -38,6 +38,36 @@ async function getFixture() {
           res.end('<!doctype html><body style="margin:0"><div style="width:900px;height:3000px;background:rebeccapurple"></div></body>')
           return
         }
+        if (req.url === '/late') {
+          // settle_ms fixture: an empty page that logs 'late-marker' and
+          // reveals #late exactly 3s after load. A capture with
+          // settle_ms >= 3000 must see both; one without settle must not.
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body style="margin:0;background:#111"><script>
+            setTimeout(() => {
+              console.log('late-marker')
+              const d = document.createElement('div')
+              d.id = 'late'
+              d.style.cssText = 'width:50px;height:50px;background:#4ff'
+              document.body.appendChild(d)
+            }, 3000)
+          <\/script></body>`)
+          return
+        }
+        if (req.url === '/slow-late') {
+          // Watchdog fixture: responds ~2s late with the late-marker page.
+          // With settle_ms 2900 and timeout_ms 3000, goto ends ~2.1s and the
+          // settle would end ~5s — past the timeout_ms + 1s deadline — so the
+          // job watchdog must fire mid-settle (504 timeout), proving the
+          // settle wait runs inside the job deadline.
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'text/html' })
+            res.end(`<!doctype html><body style="margin:0;background:#111"><script>
+              setTimeout(() => { console.log('late-marker') }, 3000)
+            <\/script></body>`)
+          }, 2000)
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
@@ -509,6 +539,46 @@ test('screenshot of the fixture page produces a real PNG', async (t) => {
   const image = await core.screenshot(shot({ url: await getFixture() }))
   assert.ok(Buffer.isBuffer(image))
   assert.deepEqual(image.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+})
+
+test('settle_ms holds the page long enough to see the 3s marker', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  const late = await core.screenshot(shot({ url: `${base}late`, settle_ms: 5000, timeout_ms: 20000, console: true }))
+  assert.equal(Buffer.isBuffer(late), false, 'console:true returns the envelope')
+  assert.ok(late.console.some((m) => m.text === 'late-marker'), 'the 3s marker must be captured')
+  assert.equal(Buffer.from(late.image, 'base64').subarray(0, 4).toString('hex'), '89504e47')
+  const early = await core.screenshot(shot({ url: `${base}late`, console: true, timeout_ms: 20000 }))
+  assert.equal(early.console.some((m) => m.text === 'late-marker'), false, 'without settle the capture must beat the 3s marker')
+})
+
+test('settle_ms waits in the selector flow after the element appears', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  const result = await core.screenshot(shot({ url: `${base}late`, selector: '#late', settle_ms: 5000, timeout_ms: 20000, console: true }))
+  assert.ok(result.console.some((m) => m.text === 'late-marker'), 'the selector capture must run after the marker fired')
+  assert.equal(Buffer.from(result.image, 'base64').subarray(0, 4).toString('hex'), '89504e47')
+})
+
+test('settle_ms runs inside the job deadline, not past it', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  // Validation-legal request whose work genuinely exceeds the deadline:
+  // the fixture responds ~2s late, so goto ends ~2.1s and the 2900ms settle
+  // would end ~5s — past the timeout_ms + 1s job deadline. The watchdog
+  // must fire mid-settle with 504 timeout, never let the settle outlive
+  // the budget. (An illegal settle_ms >= timeout_ms is rejected at
+  // validation and can never reach this path — that is a different test.)
+  await assert.rejects(
+    core.screenshot(shot({ url: `${base}slow-late`, settle_ms: 2900, timeout_ms: 3000 })),
+    (err) => err.code === 'timeout' && err.status === 504,
+  )
 })
 
 test('a device preset reaches the page as real emulation', async (t) => {
