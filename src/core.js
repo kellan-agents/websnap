@@ -447,6 +447,14 @@ export function createCore({ chromium, policy } = {}) {
       // earlier aborted navigation must not claim a later selector error.
       guards.blocked.length = 0
 
+      // Post-load settle for the plain flow: wait, then measure (fullPage) and
+      // capture, so the shot reflects the page at settle time. The selector
+      // flow settles AFTER the selector is found, below. Both waits run
+      // inside the job deadline.
+      if (plan.settleMs > 0 && plan.selector === null) {
+        await page.waitForTimeout(plan.settleMs)
+      }
+
       if (plan.screenshotOptions.fullPage) {
         // A full-page capture rasters the document size x DPR^2 device
         // pixels, and the page controls BOTH dimensions (round-2 R2-7: a
@@ -485,7 +493,12 @@ export function createCore({ chromium, policy } = {}) {
           if (plan.screenshotOptions.quality !== undefined) {
             options.quality = plan.screenshotOptions.quality
           }
-          image = await page.locator(plan.selector).screenshot(options)
+          const locator = page.locator(plan.selector)
+          await locator.waitFor({ timeout: req.timeout_ms })
+          if (plan.settleMs > 0) {
+            await page.waitForTimeout(plan.settleMs)
+          }
+          image = await locator.screenshot(options)
         } catch (err) {
           // Phase-scoped: only selector-phase timeouts are 404; everything
           // else about the selector (syntax, not attached) is a 400.

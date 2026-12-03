@@ -38,6 +38,22 @@ async function getFixture() {
           res.end('<!doctype html><body style="margin:0"><div style="width:900px;height:3000px;background:rebeccapurple"></div></body>')
           return
         }
+        if (req.url === '/late') {
+          // settle_ms fixture: an empty page that logs 'late-marker' and
+          // reveals #late exactly 3s after load. A capture with
+          // settle_ms >= 3000 must see both; one without settle must not.
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body style="margin:0;background:#111"><script>
+            setTimeout(() => {
+              console.log('late-marker')
+              const d = document.createElement('div')
+              d.id = 'late'
+              d.style.cssText = 'width:50px;height:50px;background:#4ff'
+              document.body.appendChild(d)
+            }, 3000)
+          <\/script></body>`)
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
@@ -509,6 +525,40 @@ test('screenshot of the fixture page produces a real PNG', async (t) => {
   const image = await core.screenshot(shot({ url: await getFixture() }))
   assert.ok(Buffer.isBuffer(image))
   assert.deepEqual(image.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+})
+
+test('settle_ms holds the page long enough to see the 3s marker', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  const late = await core.screenshot(shot({ url: `${base}late`, settle_ms: 5000, timeout_ms: 20000, console: true }))
+  assert.equal(Buffer.isBuffer(late), false, 'console:true returns the envelope')
+  assert.ok(late.console.some((m) => m.text === 'late-marker'), 'the 3s marker must be captured')
+  assert.equal(Buffer.from(late.image, 'base64').subarray(0, 4).toString('hex'), '89504e47')
+  const early = await core.screenshot(shot({ url: `${base}late`, console: true, timeout_ms: 20000 }))
+  assert.equal(early.console.some((m) => m.text === 'late-marker'), false, 'without settle the capture must beat the 3s marker')
+})
+
+test('settle_ms waits in the selector flow after the element appears', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  const result = await core.screenshot(shot({ url: `${base}late`, selector: '#late', settle_ms: 5000, timeout_ms: 20000, console: true }))
+  assert.ok(result.console.some((m) => m.text === 'late-marker'), 'the selector capture must run after the marker fired')
+  assert.equal(Buffer.from(result.image, 'base64').subarray(0, 4).toString('hex'), '89504e47')
+})
+
+test('settle_ms runs inside the job deadline, not past it', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  await assert.rejects(
+    core.screenshot(shot({ url: `${base}late`, settle_ms: 8000, timeout_ms: 3000 })),
+    (err) => err.code === 'timeout' && err.status === 504,
+  )
 })
 
 test('a device preset reaches the page as real emulation', async (t) => {

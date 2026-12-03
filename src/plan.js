@@ -36,6 +36,7 @@ export function buildShotPlan(req) {
     gotoOptions: { waitUntil: req.wait_until, timeout: req.timeout_ms },
     screenshotOptions,
     selector: req.selector,
+    settleMs: req.settle_ms,
     captureConsole: req.console,
   }
 }
