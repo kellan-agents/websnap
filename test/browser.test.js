@@ -54,6 +54,20 @@ async function getFixture() {
           <\/script></body>`)
           return
         }
+        if (req.url === '/slow-late') {
+          // Watchdog fixture: responds ~2s late with the late-marker page.
+          // With settle_ms 2900 and timeout_ms 3000, goto ends ~2.1s and the
+          // settle would end ~5s — past the timeout_ms + 1s deadline — so the
+          // job watchdog must fire mid-settle (504 timeout), proving the
+          // settle wait runs inside the job deadline.
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'text/html' })
+            res.end(`<!doctype html><body style="margin:0;background:#111"><script>
+              setTimeout(() => { console.log('late-marker') }, 3000)
+            <\/script></body>`)
+          }, 2000)
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
@@ -555,8 +569,14 @@ test('settle_ms runs inside the job deadline, not past it', async (t) => {
   if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
   const core = await getCore()
   const base = await getFixture()
+  // Validation-legal request whose work genuinely exceeds the deadline:
+  // the fixture responds ~2s late, so goto ends ~2.1s and the 2900ms settle
+  // would end ~5s — past the timeout_ms + 1s job deadline. The watchdog
+  // must fire mid-settle with 504 timeout, never let the settle outlive
+  // the budget. (An illegal settle_ms >= timeout_ms is rejected at
+  // validation and can never reach this path — that is a different test.)
   await assert.rejects(
-    core.screenshot(shot({ url: `${base}late`, settle_ms: 8000, timeout_ms: 3000 })),
+    core.screenshot(shot({ url: `${base}slow-late`, settle_ms: 2900, timeout_ms: 3000 })),
     (err) => err.code === 'timeout' && err.status === 504,
   )
 })
