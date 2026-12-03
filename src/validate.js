@@ -66,12 +66,12 @@ function parseCommon(body, field) {
   }
 
   const timeout_ms = body.timeout_ms === undefined ? 30000 : body.timeout_ms
-  if (!Number.isInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > 120000) {
+  if (!Number.isInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > 360000) {
     return { error: fail('timeout_ms') }
   }
 
   const settle_ms = body.settle_ms === undefined ? 0 : body.settle_ms
-  if (!Number.isInteger(settle_ms) || settle_ms < 0 || settle_ms > 60000 || settle_ms >= timeout_ms) {
+  if (!Number.isInteger(settle_ms) || settle_ms < 0 || settle_ms > 300000 || settle_ms >= timeout_ms) {
     return { error: fail('settle_ms') }
   }
 

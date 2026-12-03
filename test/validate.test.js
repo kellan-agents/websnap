@@ -31,7 +31,7 @@ const screenshotFailures = [
   ['quality over 100', { url, format: 'jpeg', quality: 101 }, 'quality'],
   ['wait_until outside enum', { url, wait_until: 'interactive' }, 'wait_until'],
   ['timeout_ms too small', { url, timeout_ms: 50 }, 'timeout_ms'],
-  ['timeout_ms too large', { url, timeout_ms: 200000 }, 'timeout_ms'],
+  ['timeout_ms too large', { url, timeout_ms: 360001 }, 'timeout_ms'],
   ['unknown key rejected', { url, fullPage: true }, 'fullPage', 'unknown_field'],
   ['unknown key code', { url, nope: 1 }, 'nope', 'unknown_field'],
   ['full_page must be a real boolean', { url, full_page: 'yes' }, 'full_page'],
@@ -45,7 +45,7 @@ const screenshotFailures = [
   ['full_page with a viewport over the capture budget', { url, viewport: { width: 5000, height: 2048 }, full_page: true }, 'full_page'],
   ['settle_ms non-integer', { url, settle_ms: 1.5 }, 'settle_ms'],
   ['settle_ms negative', { url, settle_ms: -1 }, 'settle_ms'],
-  ['settle_ms over cap', { url, settle_ms: 60001 }, 'settle_ms'],
+  ['settle_ms over cap', { url, settle_ms: 300001, timeout_ms: 360000 }, 'settle_ms'],
   ['settle_ms must be a number', { url, settle_ms: '3000' }, 'settle_ms'],
   ['settle_ms must stay under timeout_ms', { url, settle_ms: 30000, timeout_ms: 30000 }, 'settle_ms'],
 ]
@@ -103,6 +103,19 @@ test('settle_ms at the cap is accepted', () => {
   const result = parseScreenshotBody({ url, settle_ms: 60000, timeout_ms: 120000 })
   assert.equal(result.ok, true)
   assert.equal(result.req.settle_ms, 60000)
+})
+
+test('timeout_ms at the long-horizon cap is accepted', () => {
+  const result = parseScreenshotBody({ url, timeout_ms: 360000 })
+  assert.equal(result.ok, true)
+  assert.equal(result.req.timeout_ms, 360000)
+})
+
+test('settle_ms at the long-horizon cap is accepted', () => {
+  const result = parseScreenshotBody({ url, settle_ms: 300000, timeout_ms: 315000 })
+  assert.equal(result.ok, true)
+  assert.equal(result.req.settle_ms, 300000)
+  assert.equal(result.req.timeout_ms, 315000)
 })
 
 test('settle_ms under timeout_ms is accepted', () => {
