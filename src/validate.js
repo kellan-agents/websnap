@@ -70,20 +70,25 @@ function parseCommon(body, field) {
     return { error: fail('timeout_ms') }
   }
 
-  return { url, device, viewport, timeout_ms }
+  const settle_ms = body.settle_ms === undefined ? 0 : body.settle_ms
+  if (!Number.isInteger(settle_ms) || settle_ms < 0 || settle_ms > 60000 || settle_ms >= timeout_ms) {
+    return { error: fail('settle_ms') }
+  }
+
+  return { url, device, viewport, timeout_ms, settle_ms }
 }
 
 export function parseScreenshotBody(raw) {
   if (!isPlainObject(raw)) return fail('body')
   const unknown = rejectUnknownKeys(raw, new Set([
-    'url', 'device', 'viewport', 'full_page', 'selector', 'dark_mode',
-    'wait_until', 'timeout_ms', 'format', 'quality', 'console',
+  'url', 'device', 'viewport', 'full_page', 'selector', 'dark_mode',
+  'wait_until', 'timeout_ms', 'settle_ms', 'format', 'quality', 'console',
   ]))
   if (unknown !== null) return fail(unknown, 'unknown_field')
 
   const common = parseCommon(raw)
   if (common.error) return common.error
-  const { url, device, viewport, timeout_ms } = common
+  const { url, device, viewport, timeout_ms, settle_ms } = common
 
   const full_page = raw.full_page === undefined ? false : raw.full_page
   if (typeof full_page !== 'boolean') return fail('full_page')
@@ -120,7 +125,7 @@ export function parseScreenshotBody(raw) {
 
   return {
     ok: true,
-    req: { url, device, viewport, full_page, selector, dark_mode, wait_until, timeout_ms, format, quality, console: console_ },
+    req: { url, device, viewport, full_page, selector, dark_mode, wait_until, timeout_ms, settle_ms, format, quality, console: console_ },
   }
 }
 

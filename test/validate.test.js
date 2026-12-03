@@ -43,6 +43,11 @@ const screenshotFailures = [
   ['viewport device-pixel area over budget', { url, viewport: { width: 16384, height: 16384 } }, 'viewport'],
   ['viewport area over budget via dpr', { url, viewport: { width: 4096, height: 2048, device_scale_factor: 3 } }, 'viewport'],
   ['full_page with a viewport over the capture budget', { url, viewport: { width: 5000, height: 2048 }, full_page: true }, 'full_page'],
+  ['settle_ms non-integer', { url, settle_ms: 1.5 }, 'settle_ms'],
+  ['settle_ms negative', { url, settle_ms: -1 }, 'settle_ms'],
+  ['settle_ms over cap', { url, settle_ms: 60001 }, 'settle_ms'],
+  ['settle_ms must be a number', { url, settle_ms: '3000' }, 'settle_ms'],
+  ['settle_ms must stay under timeout_ms', { url, settle_ms: 30000, timeout_ms: 30000 }, 'settle_ms'],
 ]
 
 for (const [name, body, field, code] of screenshotFailures) {
@@ -74,6 +79,7 @@ test('screenshot minimal body normalizes with all defaults', () => {
       dark_mode: false,
       wait_until: 'load',
       timeout_ms: 30000,
+      settle_ms: 0,
       format: 'png',
       quality: null,
       console: false,
@@ -87,6 +93,25 @@ test('screenshot jpeg body defaults quality to 80', () => {
   assert.equal(result.req.quality, 80)
 })
 
+test('settle_ms zero is accepted and round-trips', () => {
+  const result = parseScreenshotBody({ url, settle_ms: 0 })
+  assert.equal(result.ok, true)
+  assert.equal(result.req.settle_ms, 0)
+})
+
+test('settle_ms at the cap is accepted', () => {
+  const result = parseScreenshotBody({ url, settle_ms: 60000, timeout_ms: 120000 })
+  assert.equal(result.ok, true)
+  assert.equal(result.req.settle_ms, 60000)
+})
+
+test('settle_ms under timeout_ms is accepted', () => {
+  const result = parseScreenshotBody({ url, settle_ms: 29000, timeout_ms: 30000 })
+  assert.equal(result.ok, true)
+  assert.equal(result.req.settle_ms, 29000)
+  assert.equal(result.req.timeout_ms, 30000)
+})
+
 test('screenshot explicit values round-trip', () => {
   const body = {
     url,
@@ -95,13 +120,14 @@ test('screenshot explicit values round-trip', () => {
     dark_mode: true,
     wait_until: 'networkidle',
     timeout_ms: 5000,
+    settle_ms: 4000,
     format: 'jpeg',
     quality: 75,
     console: true,
   }
   const { ok, req } = parseScreenshotBody(body)
   assert.equal(ok, true)
-  assert.deepEqual(req, { url, device: 'iPhone 15', viewport: null, full_page: true, selector: null, dark_mode: true, wait_until: 'networkidle', timeout_ms: 5000, format: 'jpeg', quality: 75, console: true })
+  assert.deepEqual(req, { url, device: 'iPhone 15', viewport: null, full_page: true, selector: null, dark_mode: true, wait_until: 'networkidle', timeout_ms: 5000, settle_ms: 4000, format: 'jpeg', quality: 75, console: true })
 })
 
 test('screenshot viewport normalizes optional fields', () => {
