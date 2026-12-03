@@ -51,8 +51,8 @@ Every route requires `Authorization: Bearer $WEBSNAP_TOKEN`. Assume
 
 Body: `{url (required, http/https), device? | viewport?, full_page?, selector?,
 dark_mode?, wait_until? ("load"|"domcontentloaded"|"networkidle", default
-"load"), timeout_ms? (default 30000, max 120000), settle_ms? (default 0, max
-60000, must be < timeout_ms), format? ("png"|"jpeg",
+"load"), timeout_ms? (default 30000, max 360000), settle_ms? (default 0, max
+300000, must be < timeout_ms), format? ("png"|"jpeg",
 default "png"), quality? (jpeg only, default 80), console? (bool)}`.
 `device` and `viewport` are mutually exclusive; so are `selector` and
 `full_page`. Errors are JSON `{error, detail}`: 400 validation, 401 token,

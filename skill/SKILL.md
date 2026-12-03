@@ -42,9 +42,9 @@ read with a vision model or image tool. `console:true` returns JSON:
 `{"url":"...","format":"A4"}` returns PDF bytes. `GET /devices` lists
 presets; `GET /health` checks liveness. A custom width beats a preset at a
 breakpoint edge: `{"url":...,"viewport":{"width":479,"height":800,
-"device_scale_factor":2,"mobile":true,"touch":true}}`. Use `-m 180` (not
+"device_scale_factor":2,"mobile":true,"touch":true}}`. Use `-m 420` (not
 the tighter default) so a slow first render or a raised `timeout_ms` near
-its 120000 max doesn't truncate the reply.
+its 360000 max doesn't truncate the reply.
 
 Always compare **at least one phone preset and one desktop** view. If the
 change involves a breakpoint, render both sides of it (e.g. 479px and 480px).
