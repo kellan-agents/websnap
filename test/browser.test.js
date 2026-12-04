@@ -581,6 +581,30 @@ test('settle_ms runs inside the job deadline, not past it', async (t) => {
   )
 })
 
+test('with concurrency 2, two slow captures overlap instead of queueing', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = createCore({ concurrency: 2 })
+  await core.start()
+  try {
+    const base = await getFixture()
+    // The fixture answers slow-late after ~2s, so two captures in parallel
+    // land in ~2.2s total while a serial queue needs ~4.3s: the threshold
+    // sits at 1.5x one capture, well above parallel and far below serial.
+    const started = Date.now()
+    const [a, b] = await Promise.all([
+      core.screenshot(shot({ url: `${base}slow-late`, timeout_ms: 20000 })),
+      core.screenshot(shot({ url: `${base}slow-late`, timeout_ms: 20000 })),
+    ])
+    const elapsed = Date.now() - started
+    assert.ok(Buffer.isBuffer(a))
+    assert.ok(Buffer.isBuffer(b))
+    assert.ok(elapsed < 3200, `two ~2s-delayed captures took ${elapsed}ms - they did not overlap`)
+  } finally {
+    await core.stop()
+  }
+})
+
 test('a device preset reaches the page as real emulation', async (t) => {
   const version = await probeChromium()
   if (!version) return t.skip('no usable Chromium — browser-gated test skipped')

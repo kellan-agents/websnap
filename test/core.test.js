@@ -147,9 +147,9 @@ const blockPrivatePolicy = {
 // fail-closed serverAddr rule would refuse it.
 const gotoPublicIp = { goto: async () => ({ serverAddr: () => ({ ipAddress: '93.184.216.34', port: 443 }) }) }
 
-async function makeCore(overrides, policy) {
+async function makeCore(overrides, policy, concurrency) {
   const fake = fakeChromium(overrides)
-  const core = createCore({ chromium: fake.chromium, policy })
+  const core = createCore({ chromium: fake.chromium, policy, concurrency })
   await core.start()
   return { core, fake }
 }
@@ -1174,6 +1174,66 @@ test('without a policy, no request-level checks run (main.js always wires one)',
   const { core } = await makeCore({ finalUrl: 'http://192.168.1.1/redirected' })
   const result = await core.screenshot(shot({ url }))
   assert.equal(result.toString(), 'fakepng')
+  await core.stop()
+})
+
+test('with concurrency 2, two jobs render at the same time', async () => {
+  let active = 0
+  let maxActive = 0
+  const { core } = await makeCore(
+    {
+      ...gotoPublicIp,
+      screenshot: async () => {
+        active++
+        maxActive = Math.max(maxActive, active)
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        active--
+        return Buffer.from('fakepng')
+      },
+    },
+    allowAllPolicy,
+    2
+  )
+  const [a, b] = await Promise.all([core.screenshot(shot({ url })), core.screenshot(shot({ url }))])
+  assert.equal(a.toString(), 'fakepng')
+  assert.equal(b.toString(), 'fakepng')
+  assert.equal(maxActive, 2, 'both jobs must be in flight at once when concurrency is 2')
+  await core.stop()
+})
+
+test('without concurrency, two jobs still render serially (default unchanged)', async () => {
+  let active = 0
+  let maxActive = 0
+  const { core } = await makeCore(
+    {
+      ...gotoPublicIp,
+      screenshot: async () => {
+        active++
+        maxActive = Math.max(maxActive, active)
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        active--
+        return Buffer.from('fakepng')
+      },
+    },
+    allowAllPolicy
+  )
+  const [a, b] = await Promise.all([core.screenshot(shot({ url })), core.screenshot(shot({ url }))])
+  assert.equal(a.toString(), 'fakepng')
+  assert.equal(b.toString(), 'fakepng')
+  assert.equal(maxActive, 1, 'the default must stay strictly serial')
+  await core.stop()
+})
+
+test('with concurrency 2, a disconnect under two in-flight jobs relaunches exactly once (R3-5)', async () => {
+  const { core, fake } = await makeCore({ ...gotoPublicIp }, allowAllPolicy, 2)
+  // Kill the healthy start-up browser; both jobs below must share the one
+  // in-flight relaunch instead of racing a second browser.
+  fake.disconnect()
+  const [a, b] = await Promise.all([core.screenshot(shot({ url })), core.screenshot(shot({ url }))])
+  assert.equal(a.toString(), 'fakepng')
+  assert.equal(b.toString(), 'fakepng')
+  assert.equal(fake.calls.launch.length, 2, 'startup + exactly one shared relaunch, never one per job')
+  assert.equal(fake.calls.newContext.length, 2, 'each job gets its own context on the relaunched browser')
   await core.stop()
 })
 
