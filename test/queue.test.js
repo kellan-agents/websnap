@@ -159,3 +159,67 @@ test('with concurrency 2, a failing job frees its slot without stalling the othe
   assert.equal(await ok2, 'ok2')
   assert.ok(events.indexOf('ok2-start') > events.indexOf('boom-start'))
 })
+
+test('a job that throws synchronously rejects through the promise, never out of run()', async () => {
+  const q = createQueue({ capacity: 8 })
+  let result = null
+  // run() must not throw even for a sync-throwing job: the caller sees a
+  // rejected promise, exactly as for any async failure.
+  assert.doesNotThrow(() => {
+    result = q.run(() => {
+      throw new Error('sync boom')
+    })
+  })
+  await assert.rejects(result, (err) => {
+    assert.equal(err.message, 'sync boom')
+    return true
+  })
+  assert.equal(q.pending, 0, 'the sync failure must restore pending')
+})
+
+test('a sync-throwing job frees its slot and the FIFO continues', async () => {
+  const q = createQueue({ capacity: 8, concurrency: 1 })
+  const boom = q.run(() => {
+    throw new Error('sync boom')
+  })
+  const after = q.run(() => wait(5, 'after'))
+  await assert.rejects(boom)
+  assert.equal(await after, 'after')
+  // The settle path frees the admission credit one microtask after the
+  // caller's continuation runs (the .finally ordering), so yield once
+  // before reading the counter.
+  await wait(1)
+  assert.equal(q.pending, 0)
+})
+
+test('a queued sync-throwing job neither crashes the process nor stalls later jobs', async () => {
+  // The failure is queued behind a running job: when its slot comes up it
+  // throws synchronously inside the settle path. The rejection must reach
+  // only its own caller (no unhandledRejection — the service exits on
+  // those), and the next waiter must still start.
+  const rejections = []
+  const onUnhandled = (reason) => rejections.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const q = createQueue({ capacity: 8, concurrency: 1 })
+    const slow = q.run(() => wait(20, 'slow'))
+    const boom = q.run(() => {
+      throw new Error('queued sync boom')
+    })
+    const after = q.run(() => wait(5, 'after'))
+    assert.equal(await slow, 'slow')
+    await assert.rejects(boom, (err) => {
+      assert.equal(err.message, 'queued sync boom')
+      return true
+    })
+    assert.equal(await after, 'after')
+    // Same one-microtask settle ordering as above: yield before reading.
+    await wait(1)
+    assert.equal(q.pending, 0)
+    // Give any escaped rejection a turn to surface before the assertion.
+    await wait(10)
+    assert.deepEqual(rejections, [], 'no rejection may escape unobserved')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})

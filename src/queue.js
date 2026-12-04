@@ -16,7 +16,24 @@ export function createQueue({ capacity = 8, concurrency = 1 } = {}) {
   // old promise chain carried).
   function start(head) {
     running++
-    head.job()
+    // A job may throw (or return a non-promise) synchronously: normalize the
+    // invocation so the failure settles exactly like an async one — through
+    // head.reject — and the slot plus admission credit are freed in the same
+    // step. Without this, the throw escapes run(), wedges the counters, and
+    // (for a queued job) rejects the discarded settle promise, which the
+    // crash-exit backstop turns into a whole-service exit.
+    let jobPromise
+    try {
+      jobPromise = Promise.resolve(head.job())
+    } catch (err) {
+      running--
+      pending--
+      head.reject(err)
+      const next = waiting.shift()
+      if (next !== undefined) start(next)
+      return
+    }
+    jobPromise
       .then(
         (value) => head.resolve(value),
         (err) => head.reject(err)

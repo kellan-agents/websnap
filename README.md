@@ -57,9 +57,11 @@ the historical serial queue: one render at a time, and a long capture
   the transient fetch-buffering residual below apply to *every in-flight
   request*, so worst-case memory is roughly N× a serial render. On a
   memory-limited host size the cgroup/container limit for N slots.
-- The crash-exit backstop still restarts the whole service, so a restart
-  now drops all N in-flight jobs (not just one) — clients must treat 5xx
-  as retryable either way.
+- The crash-exit backstop still restarts the whole service, so a crash now
+  drops every accepted job — the N rendering plus any waiting behind them
+  (up to the 8×N admission bound; clients see a dropped connection, not a
+  5xx) — so clients must treat both 5xx responses and reset connections as
+  retryable either way.
 
 2–4 suits a typical small host: renders are dominated by settle waits and
 page load, which cost almost nothing to overlap, while full-page rasters
