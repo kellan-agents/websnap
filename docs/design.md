@@ -121,9 +121,16 @@ allowed, called over the network by whatever session or pipeline needs it.
   loopback stays blocked regardless, so a token-holder can never probe the
   deploy host's localhost services. The token stays a second barrier, never
   the only one.
-- **Concurrency:** one browser instance, one page at a time; bounded queue
-  (8) → 503 when full. Mobile-DPR full-page shots are the slow case; keep it
-  simple and sequential.
+- **Concurrency** (amended 2026-12-04): one browser instance, up to
+  `WEBSNAP_CONCURRENCY` pages at a time (default 1 — the original v1
+  decision below); FIFO admission bounded at 8×N accepted-but-unfinished
+  requests → 503 when full. The original v1 ruling was "one page at a
+  time; bounded queue (8) → 503 when full. Mobile-DPR full-page shots are
+  the slow case; keep it simple and sequential." Job isolation (context,
+  watchdog, policy) was per-job from the start, so the slot scheduler only
+  changed scheduling, not enforcement; the residuals that scale with N
+  (fetch-buffer memory, crash-restart blast radius) are documented in the
+  README.
 - **Client flow (README):** `curl -H "Authorization: Bearer …" -d '{"url": …,
   "device": "iPhone 15"}' $HOST/screenshot -o shot.png`, then `read_file
   shot.png` with the vision model. Examples for every endpoint.

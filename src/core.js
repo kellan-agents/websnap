@@ -54,18 +54,17 @@ export function probeChromium() {
 // a context.route handler BEFORE it is sent (WebSocket handshakes in a
 // routeWebSocket handler); blocked requests are aborted, so the internal
 // target never sees them.
-export function createCore({ chromium, policy } = {}) {
+export function createCore({ chromium, policy, concurrency = 1 } = {}) {
   const engine = chromium ?? playwrightChromium
-  const queue = createQueue({ capacity: 8 })
+  const queue = createQueue({ capacity: 8 * concurrency, concurrency })
   let browser = null
   let stopped = false
 
   // A browser that crashed or was killed must not take the service down
-  // with it: the handle is dropped on disconnect and the next job relaunches
-  // (the queue serializes jobs, so there is no concurrent relaunch).
-  // A launch is slow to repeat and races when a dead-lined job's late
-  // recovery overlaps the next job: concurrent callers share the in-flight
-  // launch promise instead of racing a second browser (R3-5).
+  // with it: the handle is dropped on disconnect and the next job relaunches.
+  // Up to `concurrency` jobs run at once, so several can hit a dead browser
+  // together — concurrent callers share the in-flight launch promise instead
+  // of racing a second browser (R3-5).
   let launchPromise = null
   async function ensureBrowser() {
     if (stopped) throw new WebsnapError('not_started', 500, null)

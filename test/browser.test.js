@@ -581,6 +581,34 @@ test('settle_ms runs inside the job deadline, not past it', async (t) => {
   )
 })
 
+test('with concurrency 2, two slow captures overlap instead of queueing', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = createCore({ concurrency: 2 })
+  await core.start()
+  try {
+    const base = await getFixture()
+    // The fixture answers slow-late after ~2s, so two captures in parallel
+    // land in ~2.2s total while a serial queue needs ~4.3s. The threshold
+    // sits deliberately close under the serial bound: on a small or loaded
+    // runner two genuinely-overlapping renders can stretch well past the
+    // 1.5x-of-one mark, and a false "did not overlap" failure is worse
+    // review noise than a slightly looser bound — anything under the serial
+    // sum still proves overlap.
+    const started = Date.now()
+    const [a, b] = await Promise.all([
+      core.screenshot(shot({ url: `${base}slow-late`, timeout_ms: 20000 })),
+      core.screenshot(shot({ url: `${base}slow-late`, timeout_ms: 20000 })),
+    ])
+    const elapsed = Date.now() - started
+    assert.ok(Buffer.isBuffer(a))
+    assert.ok(Buffer.isBuffer(b))
+    assert.ok(elapsed < 4000, `two ~2s-delayed captures took ${elapsed}ms - they did not overlap`)
+  } finally {
+    await core.stop()
+  }
+})
+
 test('a device preset reaches the page as real emulation', async (t) => {
   const version = await probeChromium()
   if (!version) return t.skip('no usable Chromium — browser-gated test skipped')

@@ -35,12 +35,37 @@ where a Chromium is installed.
 | `PORT` | `8080` | Listen port. |
 | `WEBSNAP_TOKEN` | — | **Required.** Bearer token clients must present; the service refuses to start without it, so it never runs open. Generate one with `openssl rand -hex 32` and distribute it via an env file or secret store — never paste tokens into command lines, transcripts, or logs. |
 | `ALLOW_PRIVATE_ADDRESSES` | unset (`false`) | Set to `true` to allow private/LAN/link-local targets (e.g. internal dev servers). Loopback is never allowed, regardless of this flag. |
+| `WEBSNAP_CONCURRENCY` | `1` | How many pages render at once, as an integer 1–16 (recommended 2–4). The service refuses to start on any other value. See [Concurrency](#concurrency). |
 
 Start: `WEBSNAP_TOKEN=<token> node src/main.js`
 
 **TLS:** the service speaks plain HTTP. Terminate TLS in front of it
 (reverse proxy, load balancer, platform router) — the bearer token must
 never cross an unencrypted hop.
+
+## Concurrency
+
+`WEBSNAP_CONCURRENCY` (integer 1–16, default 1) is how many pages one
+Chromium renders at the same time. At the default 1 the service is exactly
+the historical serial queue: one render at a time, and a long capture
+(`settle_ms` up to 300000) holds everything behind it. At N:
+
+- N renders execute concurrently; others wait in FIFO order.
+- Admission capacity is 8×N accepted-but-unfinished requests (running +
+  waiting) — the 503 `queue_full` beyond it reports the scaled capacity.
+- **Peak render memory scales with N.** The per-request response budget and
+  the transient fetch-buffering residual below apply to *every in-flight
+  request*, so worst-case memory is roughly N× a serial render. On a
+  memory-limited host size the cgroup/container limit for N slots.
+- The crash-exit backstop still restarts the whole service, so a crash now
+  drops every accepted job — the N rendering plus any waiting behind them
+  (up to the 8×N admission bound; clients see a dropped connection, not a
+  5xx) — so clients must treat both 5xx responses and reset connections as
+  retryable either way.
+
+2–4 suits a typical small host: renders are dominated by settle waits and
+page load, which cost almost nothing to overlap, while full-page rasters
+are CPU-heavy and worth keeping few.
 
 ## Endpoints
 
@@ -66,9 +91,9 @@ everything else. `settle_ms` adds a fixed wait **after** load (after the
 selector is found, in selector captures) and before the screenshot — for
 pages whose content develops over time (animations, generative art). It
 runs inside the same `timeout_ms` budget, so it must be less than
-`timeout_ms`. One page renders at a time;
-the queue holds 8 requests *including* the running one, so 7 can be waiting
-before the 503s start.
+`timeout_ms`. Up to `WEBSNAP_CONCURRENCY` pages render at a time (default
+1); the queue holds 8×that many requests *including* the running ones, so
+the rest wait in FIFO order before the 503s start.
 
 Minimal:
 
@@ -259,8 +284,11 @@ for something the placement already says is not there:
   declared length is not size-capped at all. **Compression amplifies this**:
   every proxied fetch asks for `accept-encoding: identity`, but servers that
   ignore it decode inside the fetch, so a 1 MB gzip can briefly cost 1–2 GB.
-  An overload crashes the process and the supervisor restarts it; on a
-  memory-limited host put a cgroup or container limit under websnap.
+  All of this applies **per in-flight request**, so with
+  `WEBSNAP_CONCURRENCY` at N the worst case is roughly N× one render. An
+  overload crashes the process and the supervisor restarts it (dropping
+  every in-flight job); on a memory-limited host put a cgroup or container
+  limit under websnap sized for N slots.
   The startup placement check runs **once, at launch** — it is not a
   monitor, and it only sees loopback and wildcard listeners, not other
   interfaces. The Dockerfile pins the base image by digest and runs as a

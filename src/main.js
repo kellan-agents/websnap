@@ -37,7 +37,7 @@ try {
   const policy = {
     assertUrl: (url) => assertAllowedHost(url, { allowPrivate: config.allowPrivateAddresses }),
   }
-  const core = createCore({ policy })
+  const core = createCore({ policy, concurrency: config.concurrency })
   await core.start()
   const server = http.createServer(createApp({ config, core }))
   server.listen(config.port)

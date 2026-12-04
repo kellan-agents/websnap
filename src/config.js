@@ -4,10 +4,22 @@ export function loadConfig(env) {
     throw new Error('WEBSNAP_TOKEN is required: set it to the bearer token clients must present. Refusing to start.')
   }
   const port = env.PORT !== undefined ? Number(env.PORT) : 8080
+  // Concurrency must be an exact integer string: no floats, signs, or
+  // surrounding whitespace, and within the 1-16 range — anything else
+  // refuses to start rather than silently degrading to a guess.
+  const concurrencyRaw = env.WEBSNAP_CONCURRENCY
+  let concurrency = 1
+  if (concurrencyRaw !== undefined) {
+    if (!/^[1-9][0-9]*$/.test(concurrencyRaw) || Number(concurrencyRaw) > 16) {
+      throw new Error('WEBSNAP_CONCURRENCY must be an integer between 1 and 16 (recommended 2-4). Refusing to start.')
+    }
+    concurrency = Number(concurrencyRaw)
+  }
   return {
     port,
     token,
     allowPrivateAddresses: env.ALLOW_PRIVATE_ADDRESSES === 'true',
     allowLocalListeners: env.WEBSNAP_ALLOW_LOCAL_LISTENERS === '1' || env.WEBSNAP_ALLOW_LOCAL_LISTENERS === 'true',
+    concurrency,
   }
 }
