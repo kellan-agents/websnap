@@ -82,6 +82,13 @@ async function getFixture() {
           res.end('<!doctype html><body><main><h1>Tree Fixture</h1><button>Do the thing</button></main></body>')
           return
         }
+        if (req.url === '/notfound') {
+          // http_status fixture: a real 404 with a reason phrase, so the
+          // console envelope can be asserted against an error status.
+          res.writeHead(404, { 'Content-Type': 'text/plain' })
+          res.end('no such piece')
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
@@ -578,6 +585,49 @@ test('accessibility final_url reports the post-redirect landing page under the p
     const base = await getFixture()
     const result = await core.accessibility({ url: `${base}redirect-a11y`, device: null, viewport: null, timeout_ms: 30000, settle_ms: 0 })
     assert.ok(result.final_url.endsWith('/a11y'), `final_url must be the landing page, got ${result.final_url}`)
+  } finally {
+    await core.stop()
+  }
+})
+
+test('console envelope reports http_status for a 404 page', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const result = await core.screenshot(shot({ url: `${await getFixture()}notfound`, console: true }))
+  assert.equal(result.http_status, 404, `a 404 capture must say so in the envelope, got ${result.http_status}`)
+  assert.equal(result.status_text, 'Not Found')
+})
+
+test('http_status follows the proxied redirect chain to the landing status', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  // Proxy semantics (the production path): the route handler follows the
+  // 302 itself and fulfills the FINAL response at the original URL, so the
+  // goto response carries the LANDING status — the same authority the
+  // accessibility final_url reports, and the thing a plain (no-policy) test
+  // can never exercise because Chromium follows redirects natively there.
+  const core = createCore({ policy: { assertUrl: async () => {} } })
+  await core.start()
+  try {
+    const base = await getFixture()
+    const result = await core.screenshot(shot({ url: `${base}redirect-a11y`, console: true }))
+    assert.equal(result.http_status, 200, 'the proxied 302 must report the landing status, not the redirect\'s')
+  } finally {
+    await core.stop()
+  }
+})
+
+test('accessibility reply carries the landing http status', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = createCore({ policy: { assertUrl: async () => {} } })
+  await core.start()
+  try {
+    const base = await getFixture()
+    const result = await core.accessibility({ url: `${base}redirect-a11y`, device: null, viewport: null, timeout_ms: 30000, settle_ms: 0 })
+    assert.equal(result.http_status, 200)
+    assert.ok(result.final_url.endsWith('/a11y'))
   } finally {
     await core.stop()
   }

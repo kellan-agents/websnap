@@ -542,6 +542,14 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
         console: logs,
         page_errors: pageErrors,
         final_url: page.url(),
+        // The landing page's HTTP status, from the same goto response
+        // final_url's truth comes from — reported, never enforced, so a
+        // deliberate capture of an error page keeps working (issue #2).
+        // Under the policy proxy the route handler fulfills the FINAL
+        // response at the original URL, so this is the landing status. A
+        // null response (204/205) reports null rather than a guess.
+        http_status: response ? response.status() : null,
+        status_text: response ? response.statusText() : null,
         elapsed_ms: Date.now() - startedAt,
       }
       if (plan.captureHtml) {
@@ -629,7 +637,7 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
       state.context = context
       const { page } = created
       try {
-        await gotoOr502(page, req, plan.gotoOptions, guards)
+        const response = await gotoOr502(page, req, plan.gotoOptions, guards)
         await assertLandingUrl(page, guards)
         if (plan.settleMs > 0) {
           await page.waitForTimeout(plan.settleMs)
@@ -650,6 +658,12 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
           // proxy-recorded landing URL, which is also what the landing check
           // validates, from day one.
           final_url: guards.landingUrl ?? page.url(),
+          // Same authority as final_url: the landing status from the goto
+          // response (the proxy fulfills the final response at the original
+          // URL, so this is the status of the page that rendered, not the
+          // redirect's). Reported, never enforced (issue #2).
+          http_status: response ? response.status() : null,
+          status_text: response ? response.statusText() : null,
           elapsed_ms: Date.now() - startedAt,
         }
       } finally {

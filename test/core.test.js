@@ -83,7 +83,9 @@ function fakeChromium(overrides = {}) {
       // A loaded page emits console output and sometimes page errors.
       listeners.console?.({ type: () => 'log', text: () => 'from fixture' })
       listeners.pageerror?.(new Error('fixture page error'))
-      return {}
+      // A real goto resolves with the navigation Response (or null for a
+      // 204/205) — always carrying status()/statusText(), like Playwright's.
+      return { status: () => 200, statusText: () => 'OK' }
     },
     screenshot: async (opts) => {
       calls.screenshot.push(opts)
@@ -261,6 +263,24 @@ test('html capture returns the rendered DOM in the envelope', async () => {
   assert.equal(result.html, '<html><body>fake rendered DOM</body></html>')
   assert.equal(Buffer.from(result.image, 'base64').toString(), 'fakepng')
   assert.equal(result.console, null)
+})
+
+test('console envelope reports the landing http status from the goto response', async () => {
+  const { core } = await makeCore({
+    goto: async () => ({ status: () => 404, statusText: () => 'Not Found' }),
+  })
+  const result = await core.screenshot(shot({ url, console: true }))
+  assert.equal(result.http_status, 404)
+  assert.equal(result.status_text, 'Not Found')
+})
+
+test('a goto that resolves without a response reports http_status null', async () => {
+  // Playwright resolves goto with null for a 204/205 response: the capture
+  // still succeeds, and the honest status report is null, not a guess.
+  const { core } = await makeCore({ goto: async () => null })
+  const result = await core.screenshot(shot({ url, console: true }))
+  assert.equal(result.http_status, null)
+  assert.equal(result.status_text, null)
 })
 
 test('a selector shot requests the element screenshot', async () => {
