@@ -138,6 +138,24 @@ export function parseScreenshotBody(raw) {
 
 const PDF_FORMATS = new Set(['Letter', 'Legal', 'Tabloid', 'Ledger', 'A0', 'A1', 'A2', 'A3', 'A4', 'A5'])
 
+// The accessibility tree is not a screenshot: no full_page, selector,
+// dark_mode, format or wait_until — exactly the common body. Anything else
+// is rejected so the tree endpoint cannot silently grow capture semantics.
+export function parseAccessibilityBody(raw) {
+  if (!isPlainObject(raw)) return fail('body')
+  const unknown = rejectUnknownKeys(raw, new Set(['url', 'device', 'viewport', 'timeout_ms', 'settle_ms']))
+  if (unknown !== null) return fail(unknown, 'unknown_field')
+
+  const common = parseCommon(raw)
+  if (common.error) return common.error
+  const { url, device, viewport, timeout_ms, settle_ms } = common
+
+  return {
+    ok: true,
+    req: { url, device, viewport, timeout_ms, settle_ms },
+  }
+}
+
 export function parsePdfBody(raw) {
   if (!isPlainObject(raw)) return fail('body')
   // device/viewport are deliberately absent from pdf bodies: Playwright's

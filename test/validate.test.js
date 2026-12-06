@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import { WebsnapError } from '../src/errors.js'
-import { parseScreenshotBody, parsePdfBody, readJsonBody } from '../src/validate.js'
+import { parseScreenshotBody, parsePdfBody, parseAccessibilityBody, readJsonBody } from '../src/validate.js'
 
 const url = 'https://example.com/'
 
@@ -209,6 +209,28 @@ test('pdf explicit values round-trip', () => {
   const { ok, req } = parsePdfBody({ url, format: 'Letter', print_background: false, timeout_ms: 45000 })
   assert.equal(ok, true)
   assert.deepEqual(req, { url, format: 'Letter', print_background: false, timeout_ms: 45000 })
+})
+
+test('accessibility minimal body normalizes with common defaults', () => {
+  const result = parseAccessibilityBody({ url })
+  assert.deepEqual(result, {
+    ok: true,
+    req: { url, device: null, viewport: null, timeout_ms: 30000, settle_ms: 0 },
+  })
+})
+
+test('accessibility rejects screenshot-only keys', () => {
+  assertInvalid(parseAccessibilityBody({ url, full_page: true }), 'full_page', 'unknown_field')
+  assertInvalid(parseAccessibilityBody({ url, format: 'webp' }), 'format', 'unknown_field')
+  assertInvalid(parseAccessibilityBody({ url, wait_until: 'networkidle' }), 'wait_until', 'unknown_field')
+})
+
+test('accessibility enforces device XOR viewport and url checks', () => {
+  assertInvalid(parseAccessibilityBody({ url, device: 'iPhone 15', viewport: { width: 10, height: 10 } }), 'device')
+  assertInvalid(parseAccessibilityBody({ url: 'notaurl' }), 'url')
+  const ok = parseAccessibilityBody({ url, device: 'iPhone 15', timeout_ms: 5000 })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.req.timeout_ms, 5000)
 })
 
 async function assertRejects(promise, { status, code, detailCheck }) {
