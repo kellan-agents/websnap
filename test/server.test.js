@@ -124,6 +124,18 @@ test('jpeg screenshots come back as image/jpeg', async () => {
   await s.stop()
 })
 
+test('webp screenshots come back as image/webp', async () => {
+  const s = await startServer()
+  const { status, contentType } = await call(s.base, {
+    method: 'POST',
+    path: '/screenshot',
+    body: { url: 'http://93.184.216.34/', format: 'webp' },
+  })
+  assert.equal(status, 200)
+  assert.ok(contentType.startsWith('image/webp'))
+  await s.stop()
+})
+
 test('console mode returns JSON carrying the core result', async () => {
   const s = await startServer()
   const { status, json } = await call(s.base, {

@@ -52,7 +52,9 @@ export function createApp({ config, core }) {
     if (request.console) {
       return sendJson(res, 200, result)
     }
-    const contentType = request.format === 'jpeg' ? 'image/jpeg' : 'image/png'
+    const contentType = request.format === 'jpeg'
+      ? 'image/jpeg'
+      : request.format === 'webp' ? 'image/webp' : 'image/png'
     res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': result.length })
     res.end(result)
   }

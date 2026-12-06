@@ -28,7 +28,9 @@ export function buildShotPlan(req) {
     contextOptions.colorScheme = 'dark'
   }
   const screenshotOptions = { fullPage: req.full_page, type: req.format }
-  if (req.format === 'jpeg') {
+  // Lossy formats carry the quality knob; png is lossless and Playwright
+  // ignores quality there, so it is simply never set for png.
+  if (req.format === 'jpeg' || req.format === 'webp') {
     screenshotOptions.quality = req.quality
   }
   return {

@@ -541,6 +541,16 @@ test('screenshot of the fixture page produces a real PNG', async (t) => {
   assert.deepEqual(image.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
 })
 
+test('webp screenshot produces real RIFF/WEBP bytes', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const image = await core.screenshot(shot({ url: await getFixture(), format: 'webp' }))
+  assert.ok(Buffer.isBuffer(image))
+  assert.equal(image.subarray(0, 4).toString('ascii'), 'RIFF')
+  assert.equal(image.subarray(8, 12).toString('ascii'), 'WEBP')
+})
+
 test('settle_ms holds the page long enough to see the 3s marker', async (t) => {
   const version = await probeChromium()
   if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
