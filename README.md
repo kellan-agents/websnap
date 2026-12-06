@@ -126,7 +126,8 @@ curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
 ```
 
 Console capture — JSON with base64 image, console log, page errors, final
-URL, elapsed ms (decode the image with `base64 -d`):
+URL, the landing page's HTTP status, elapsed ms (decode the image with
+`base64 -d`):
 
 ```bash
 curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
@@ -134,6 +135,12 @@ curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
   -d '{"url": "https://example.com/", "console": true}' \
   "$WEBSNAP_URL/screenshot" -o shot-with-console.json
 ```
+
+Error statuses are reported, never enforced — a 404 or 500 page still
+captures fine; the envelope's `http_status` (and `status_text`, empty for
+HTTP/2) says what the pixels came from. A capture of a 204/205 reports
+`http_status: null` (Playwright resolves the navigation with no response
+there).
 
 WebP — much smaller files than png/jpeg for the same capture; ideal when
 the image is headed for a vision model. `quality` applies (default 80):
@@ -147,7 +154,8 @@ curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
 
 Rendered DOM — `html: true` returns the post-JS DOM (`page.content()`)
 beside the image, in the same JSON envelope shape as `console: true`
-(`image`, `html`, `console`, `page_errors`, `final_url`, `elapsed_ms`;
+(`image`, `html`, `console`, `page_errors`, `final_url`, `http_status`,
+`status_text`, `elapsed_ms`;
 `console` stays `null` unless you also ask for it). Opt in per capture — a
 large page means a large reply:
 
@@ -183,7 +191,8 @@ present and enabled?" is one string search here, not an image read.
 Body: `{url, device? | viewport?, timeout_ms?, settle_ms?}` — exactly the
 common capture options; anything else is rejected (the tree is not a
 screenshot: no `full_page`, `selector`, or `format`). → JSON
-`{snapshot, final_url, elapsed_ms}`. Errors map exactly like `/screenshot`
+`{snapshot, final_url, http_status, status_text, elapsed_ms}`. Errors map
+exactly like `/screenshot`
 (blocked address 400, navigation failure 502, timeout 504). `settle_ms`
 waits after load before the tree is read, for pages that build their DOM
 over time.
