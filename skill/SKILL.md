@@ -1,6 +1,6 @@
 ---
 name: websnap-visual-checks
-description: Use when making or reviewing a change that affects how a web page looks or behaves (CSS, layout, responsive rules, markup, UI copy), when asked to confirm a design change or a reported layout bug (e.g. "the button is hidden on mobile"), when writing or reviewing frontend code with media queries, or when about to claim a frontend change is done and verified. Covers taking page snapshots at device presets (screenshots, PDFs, console capture) with a websnap service and reading them with vision.
+description: Use when making or reviewing a change that affects how a web page looks or behaves (CSS, layout, responsive rules, markup, UI copy), when asked to confirm a design change or a reported layout bug (e.g. "the button is hidden on mobile"), when writing or reviewing frontend code with media queries, or when about to claim a frontend change is done and verified. Covers taking page snapshots at device presets (screenshots incl. webp, PDFs, console/DOM capture, accessibility tree) with a websnap service and reading them with vision.
 ---
 
 # Visual verification of web pages (websnap)
@@ -35,16 +35,23 @@ curl -s -m 180 -X POST -H "Authorization: Bearer $WEBSNAP_TOKEN" \
   "$WEBSNAP_URL/screenshot" -o shot-desktop.png
 ```
 
-`console:false` (default) returns raw PNG/JPEG bytes — save as `.png` and
-read with a vision model or image tool. `console:true` returns JSON:
-`image` (base64 — decode with `base64 -d`), `console`, `page_errors`,
-`final_url`, `elapsed_ms`. Print jobs: `POST /pdf` with
-`{"url":"...","format":"A4"}` returns PDF bytes. `GET /devices` lists
-presets; `GET /health` checks liveness. A custom width beats a preset at a
-breakpoint edge: `{"url":...,"viewport":{"width":479,"height":800,
-"device_scale_factor":2,"mobile":true,"touch":true}}`. Use `-m 420` (not
-the tighter default) so a slow first render or a raised `timeout_ms` near
-its 360000 max doesn't truncate the reply.
+`console:false` (default) returns raw PNG/JPEG/WebP bytes — save as
+`.png`/`.webp` and read with a vision model or image tool; `format:"webp"`
+(with `quality`, default 80) makes files several times smaller, ideal when
+the image is headed for a vision model — keep png for lossless needs.
+`console:true` returns JSON: `image` (base64 — decode with `base64 -d`),
+`console`, `page_errors`, `final_url`, `elapsed_ms`; `html:true` returns the
+same envelope plus the rendered post-JS DOM in `html` — diffable evidence
+beside the pixels. For content/structure questions ("is the button present
+and enabled?") skip the image entirely: `POST /accessibility` with the same
+`url`/`device`/`viewport` body returns a YAML accessibility tree
+(`snapshot`) that answers with a string search, not a vision call. Print
+jobs: `POST /pdf` with `{"url":"...","format":"A4"}` returns PDF bytes.
+`GET /devices` lists presets; `GET /health` checks liveness. A custom width
+beats a preset at a breakpoint edge: `{"url":...,"viewport":{"width":479,
+"height":800,"device_scale_factor":2,"mobile":true,"touch":true}}`. Use
+`-m 420` (not the tighter default) so a slow first render or a raised
+`timeout_ms` near its 360000 max doesn't truncate the reply.
 
 Always compare **at least one phone preset and one desktop** view. If the
 change involves a breakpoint, render both sides of it (e.g. 479px and 480px).
@@ -90,5 +97,9 @@ checks alone when the change affects layout.
 - Vision descriptions are model reads, not pixel diffs: have vision answer a
   concrete question ("is the menu button fully visible and unoverlapped?")
   rather than "describe the page".
+- If a snapshot shows a Cloudflare-style challenge page (deploy hosts sit on
+  datacenter IPs, which such sites often challenge), say so in the report —
+  it is the honest result from that network position, not the page's
+  content.
 - Keep snapshots in the session scratch directory so the user can open
   them via chat links; clean them up when the check is done.
