@@ -68,6 +68,13 @@ async function getFixture() {
           }, 2000)
           return
         }
+        if (req.url === '/a11y') {
+          // Accessibility fixture: a heading and a named button, so the
+          // ariaSnapshot tree has distinctive roles and names to assert on.
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end('<!doctype html><body><main><h1>Tree Fixture</h1><button>Do the thing</button></main></body>')
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
@@ -549,6 +556,19 @@ test('webp screenshot produces real RIFF/WEBP bytes', async (t) => {
   assert.ok(Buffer.isBuffer(image))
   assert.equal(image.subarray(0, 4).toString('ascii'), 'RIFF')
   assert.equal(image.subarray(8, 12).toString('ascii'), 'WEBP')
+})
+
+test('accessibility returns the fixture page tree', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  const result = await core.accessibility({ url: `${base}a11y`, device: null, viewport: null, timeout_ms: 30000, settle_ms: 0 })
+  assert.equal(typeof result.snapshot, 'string')
+  assert.ok(result.snapshot.includes('heading "Tree Fixture"'), 'tree carries the fixture heading')
+  assert.ok(result.snapshot.includes('button "Do the thing"'), 'tree carries the fixture button')
+  assert.ok(result.final_url.includes('/a11y'))
+  assert.ok(Number.isInteger(result.elapsed_ms) && result.elapsed_ms >= 0)
 })
 
 test('html:true returns the rendered DOM beside the image', async (t) => {

@@ -51,3 +51,13 @@ export function buildPdfPlan(req) {
     pdfOptions: { format: req.format, printBackground: req.print_background },
   }
 }
+
+// The tree capture loads like the PDF flow (plain 'load' — a DOM tree does
+// not need networkidle) and reuses the same device/viewport emulation.
+export function buildAccessibilityPlan(req) {
+  return {
+    contextOptions: buildContextOptions(req),
+    gotoOptions: { waitUntil: 'load', timeout: req.timeout_ms },
+    settleMs: req.settle_ms,
+  }
+}
