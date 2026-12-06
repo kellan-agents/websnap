@@ -39,6 +39,11 @@ async function startServer({ configOverrides = {}, coreOverrides = {} } = {}) {
       if (coreOverrides.pdf) return coreOverrides.pdf(req, opts)
       return Buffer.from('%PDF-fake')
     },
+    accessibility: async (req, opts) => {
+      seen.push(['accessibility', req])
+      if (coreOverrides.accessibility) return coreOverrides.accessibility(req, opts)
+      return { snapshot: '- button "fake"', final_url: 'http://93.184.216.34/final', elapsed_ms: 1 }
+    },
   }
   const config = { port: 0, token: 'secret', allowPrivateAddresses: false, ...configOverrides }
   const server = http.createServer(createApp({ config, core }))
@@ -79,6 +84,7 @@ test('every route requires the bearer token', async () => {
     { method: 'GET', path: '/devices' },
     { method: 'POST', path: '/screenshot', body: { url: 'http://93.184.216.34/' } },
     { method: 'POST', path: '/pdf', body: { url: 'http://93.184.216.34/' } },
+    { method: 'POST', path: '/accessibility', body: { url: 'http://93.184.216.34/' } },
   ]) {
     for (const token of [null, 'wrong']) {
       const { status, json } = await call(s.base, { ...callSpec, token })
@@ -124,6 +130,18 @@ test('jpeg screenshots come back as image/jpeg', async () => {
   await s.stop()
 })
 
+test('webp screenshots come back as image/webp', async () => {
+  const s = await startServer()
+  const { status, contentType } = await call(s.base, {
+    method: 'POST',
+    path: '/screenshot',
+    body: { url: 'http://93.184.216.34/', format: 'webp' },
+  })
+  assert.equal(status, 200)
+  assert.ok(contentType.startsWith('image/webp'))
+  await s.stop()
+})
+
 test('console mode returns JSON carrying the core result', async () => {
   const s = await startServer()
   const { status, json } = await call(s.base, {
@@ -133,6 +151,57 @@ test('console mode returns JSON carrying the core result', async () => {
   })
   assert.equal(status, 200)
   assert.equal(Buffer.from(json.image, 'base64').toString(), 'fakepng')
+  await s.stop()
+})
+
+test('POST /accessibility returns the tree JSON', async () => {
+  const s = await startServer()
+  const { status, json } = await call(s.base, {
+    method: 'POST',
+    path: '/accessibility',
+    body: { url: 'http://93.184.216.34/' },
+  })
+  assert.equal(status, 200)
+  assert.equal(json.snapshot, '- button "fake"')
+  assert.equal(s.seen[0][0], 'accessibility')
+  await s.stop()
+})
+
+test('accessibility bodies reject screenshot-only keys', async () => {
+  const s = await startServer()
+  const { status, json } = await call(s.base, {
+    method: 'POST',
+    path: '/accessibility',
+    body: { url: 'http://93.184.216.34/', full_page: true },
+  })
+  assert.equal(status, 400)
+  assert.equal(json.error, 'unknown_field')
+  assert.deepEqual(json.detail, { field: 'full_page' })
+  await s.stop()
+})
+
+test('html:true without console still returns the JSON envelope', async () => {
+  const s = await startServer({
+    coreOverrides: {
+      screenshot: async () => ({
+        image: Buffer.from('fakepng').toString('base64'),
+        html: '<html><body>rendered</body></html>',
+        console: null,
+        page_errors: null,
+        final_url: 'http://93.184.216.34/final',
+        elapsed_ms: 1,
+      }),
+    },
+  })
+  const { status, contentType, json } = await call(s.base, {
+    method: 'POST',
+    path: '/screenshot',
+    body: { url: 'http://93.184.216.34/', html: true },
+  })
+  assert.equal(status, 200)
+  assert.ok(contentType.startsWith('application/json'))
+  assert.equal(Buffer.from(json.image, 'base64').toString(), 'fakepng')
+  assert.equal(json.html, '<html><body>rendered</body></html>')
   await s.stop()
 })
 

@@ -69,6 +69,13 @@ test('jpeg screenshots carry quality; png screenshots have none', () => {
   assert.equal('quality' in png.screenshotOptions, false)
 })
 
+test('webp screenshots carry quality like jpeg', () => {
+  const webp = buildShotPlan(shot({ url, format: 'webp', quality: 70 }))
+  assert.deepEqual(webp.screenshotOptions, { fullPage: false, type: 'webp', quality: 70 })
+  const defaulted = buildShotPlan(shot({ url, format: 'webp' }))
+  assert.equal(defaulted.screenshotOptions.quality, 80)
+})
+
 test('full_page and selector and console carry through', () => {
   const plan = buildShotPlan(shot({ url, full_page: true }))
   assert.equal(plan.screenshotOptions.fullPage, true)

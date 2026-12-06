@@ -1,7 +1,7 @@
 import { chromium as playwrightChromium } from 'playwright'
 import { WebsnapError } from './errors.js'
 import { createQueue } from './queue.js'
-import { buildShotPlan, buildPdfPlan } from './plan.js'
+import { buildShotPlan, buildPdfPlan, buildAccessibilityPlan } from './plan.js'
 import { MAX_DEVICE_PIXELS } from './validate.js'
 
 let probePromise = null
@@ -123,6 +123,10 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
 
     pdf(req, opts) {
       return queue.run(() => pdfJob(req, opts?.signal))
+    },
+
+    accessibility(req, opts) {
+      return queue.run(() => accessibilityJob(req, opts?.signal))
     },
   }
 
@@ -527,16 +531,31 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
 
       await assertLandingUrl(page, guards)
 
-      if (!plan.captureConsole) {
+      if (!plan.captureConsole && !plan.captureHtml) {
         return image
       }
-      return {
+      // The DOM is read after the post-capture landing check, so the html
+      // layer reports the page the image came from — captured AFTER the
+      // screenshot, like every other evidence layer in this envelope.
+      const envelope = {
         image: image.toString('base64'),
         console: logs,
         page_errors: pageErrors,
         final_url: page.url(),
         elapsed_ms: Date.now() - startedAt,
       }
+      if (plan.captureHtml) {
+        // The DOM read is a capture-phase step like the screenshot itself: a
+        // page that self-navigates or tears down between the landing check
+        // and this read must map to capture_failed 502, never a raw 500.
+        try {
+          envelope.html = await page.content()
+        } catch (err) {
+          if (err instanceof WebsnapError) throw err
+          throw new WebsnapError('capture_failed', 502, null)
+        }
+      }
+      return envelope
       } finally {
         await context.close().catch(() => {})
       }
@@ -579,6 +598,60 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
         }
         await assertLandingUrl(page, guards)
         return doc
+      } finally {
+        await context.close().catch(() => {})
+      }
+    })
+  }
+
+  // The tree capture follows the pdfJob skeleton (same ownership and
+  // deadline rules); the capture phase is the ariaSnapshot instead of a
+  // raster, so the same error mapping applies — a blocked navigation is
+  // blocked_address, a dead target is navigation_failed/capture_failed,
+  // and the deadline/abort races behave exactly like a screenshot's.
+  async function accessibilityJob(req, signal) {
+    const plan = buildAccessibilityPlan(req)
+    const startedAt = Date.now()
+    const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
+    return await runBounded(req, signal, async (state) => {
+      let created
+      try {
+        created = await newPage(plan.contextOptions, guards)
+      } catch (err) {
+        if (err instanceof WebsnapError) throw err
+        throw new WebsnapError('capture_failed', 502, null)
+      }
+      if (state.settled) {
+        await created.context.close().catch(() => {})
+        throw new WebsnapError('cancelled', 499, null)
+      }
+      const context = created.context
+      state.context = context
+      const { page } = created
+      try {
+        await gotoOr502(page, req, plan.gotoOptions, guards)
+        await assertLandingUrl(page, guards)
+        if (plan.settleMs > 0) {
+          await page.waitForTimeout(plan.settleMs)
+        }
+        let snapshot
+        try {
+          snapshot = await page.locator('body').ariaSnapshot()
+        } catch (err) {
+          if (err instanceof WebsnapError) throw err
+          throw new WebsnapError('capture_failed', 502, null)
+        }
+        await assertLandingUrl(page, guards)
+        return {
+          snapshot,
+          // The proxy fulfills server-side redirects at the ORIGINAL request
+          // URL, so page.url() lags the true landing page (the documented
+          // console-mode residual) — this new endpoint reports the
+          // proxy-recorded landing URL, which is also what the landing check
+          // validates, from day one.
+          final_url: guards.landingUrl ?? page.url(),
+          elapsed_ms: Date.now() - startedAt,
+        }
       } finally {
         await context.close().catch(() => {})
       }

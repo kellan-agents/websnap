@@ -28,7 +28,9 @@ export function buildShotPlan(req) {
     contextOptions.colorScheme = 'dark'
   }
   const screenshotOptions = { fullPage: req.full_page, type: req.format }
-  if (req.format === 'jpeg') {
+  // Lossy formats carry the quality knob; png is lossless and Playwright
+  // ignores quality there, so it is simply never set for png.
+  if (req.format === 'jpeg' || req.format === 'webp') {
     screenshotOptions.quality = req.quality
   }
   return {
@@ -38,6 +40,7 @@ export function buildShotPlan(req) {
     selector: req.selector,
     settleMs: req.settle_ms,
     captureConsole: req.console,
+    captureHtml: req.html,
   }
 }
 
@@ -46,5 +49,15 @@ export function buildPdfPlan(req) {
     contextOptions: buildContextOptions(req),
     gotoOptions: { waitUntil: 'load', timeout: req.timeout_ms },
     pdfOptions: { format: req.format, printBackground: req.print_background },
+  }
+}
+
+// The tree capture loads like the PDF flow (plain 'load' — a DOM tree does
+// not need networkidle) and reuses the same device/viewport emulation.
+export function buildAccessibilityPlan(req) {
+  return {
+    contextOptions: buildContextOptions(req),
+    gotoOptions: { waitUntil: 'load', timeout: req.timeout_ms },
+    settleMs: req.settle_ms,
   }
 }

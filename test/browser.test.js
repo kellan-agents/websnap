@@ -68,6 +68,20 @@ async function getFixture() {
           }, 2000)
           return
         }
+        if (req.url === '/redirect-a11y') {
+          // Redirect fixture: 302 to /a11y, for asserting the landing URL
+          // the proxy records when it follows server-side redirects itself.
+          res.writeHead(302, { Location: '/a11y' })
+          res.end()
+          return
+        }
+        if (req.url === '/a11y') {
+          // Accessibility fixture: a heading and a named button, so the
+          // ariaSnapshot tree has distinctive roles and names to assert on.
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end('<!doctype html><body><main><h1>Tree Fixture</h1><button>Do the thing</button></main></body>')
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
@@ -539,6 +553,60 @@ test('screenshot of the fixture page produces a real PNG', async (t) => {
   const image = await core.screenshot(shot({ url: await getFixture() }))
   assert.ok(Buffer.isBuffer(image))
   assert.deepEqual(image.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+})
+
+test('webp screenshot produces real RIFF/WEBP bytes', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const image = await core.screenshot(shot({ url: await getFixture(), format: 'webp' }))
+  assert.ok(Buffer.isBuffer(image))
+  assert.equal(image.subarray(0, 4).toString('ascii'), 'RIFF')
+  assert.equal(image.subarray(8, 12).toString('ascii'), 'WEBP')
+})
+
+test('accessibility final_url reports the post-redirect landing page under the proxy', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  // A permissive policy still wires the in-process egress proxy — the
+  // production path, where server-side redirects are followed by route.fetch
+  // and the response is fulfilled at the ORIGINAL request URL, so page.url()
+  // lags the true landing page (the known console-mode residual).
+  const core = createCore({ policy: { assertUrl: async () => {} } })
+  await core.start()
+  try {
+    const base = await getFixture()
+    const result = await core.accessibility({ url: `${base}redirect-a11y`, device: null, viewport: null, timeout_ms: 30000, settle_ms: 0 })
+    assert.ok(result.final_url.endsWith('/a11y'), `final_url must be the landing page, got ${result.final_url}`)
+  } finally {
+    await core.stop()
+  }
+})
+
+test('accessibility returns the fixture page tree', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  const result = await core.accessibility({ url: `${base}a11y`, device: null, viewport: null, timeout_ms: 30000, settle_ms: 0 })
+  assert.equal(typeof result.snapshot, 'string')
+  assert.ok(result.snapshot.includes('heading "Tree Fixture"'), 'tree carries the fixture heading')
+  assert.ok(result.snapshot.includes('button "Do the thing"'), 'tree carries the fixture button')
+  assert.ok(result.final_url.includes('/a11y'))
+  assert.ok(Number.isInteger(result.elapsed_ms) && result.elapsed_ms >= 0)
+})
+
+test('html:true returns the rendered DOM beside the image', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const result = await core.screenshot(shot({ url: await getFixture(), html: true }))
+  assert.equal(Buffer.isBuffer(result), false, 'html:true returns the JSON envelope')
+  assert.ok(result.html.includes('id="hero"'), 'the rendered DOM carries the fixture markup')
+  assert.equal(Buffer.from(result.image, 'base64').subarray(0, 4).toString('hex'), '89504e47')
+  assert.equal(result.console, null, 'console stays null when console:false')
+  assert.ok(result.final_url.includes('127.0.0.1'))
+  assert.ok(Number.isInteger(result.elapsed_ms))
 })
 
 test('settle_ms holds the page long enough to see the 3s marker', async (t) => {

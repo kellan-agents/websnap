@@ -77,8 +77,9 @@ Every route requires `Authorization: Bearer $WEBSNAP_TOKEN`. Assume
 Body: `{url (required, http/https), device? | viewport?, full_page?, selector?,
 dark_mode?, wait_until? ("load"|"domcontentloaded"|"networkidle", default
 "load"), timeout_ms? (default 30000, max 360000), settle_ms? (default 0, max
-300000, must be < timeout_ms), format? ("png"|"jpeg",
-default "png"), quality? (jpeg only, default 80), console? (bool)}`.
+300000, must be < timeout_ms), format? ("png"|"jpeg"|"webp",
+default "png"), quality? (jpeg/webp only, integer 1–100, default 80;
+rejected for png — png is lossless), console? (bool), html? (bool)}`.
 `device` and `viewport` are mutually exclusive; so are `selector` and
 `full_page`. Errors are JSON `{error, detail}`: 400 validation, 401 token,
 404 selector not found, 413 body over 16 KB, 499 job cancelled (client
@@ -134,6 +135,29 @@ curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
   "$WEBSNAP_URL/screenshot" -o shot-with-console.json
 ```
 
+WebP — much smaller files than png/jpeg for the same capture; ideal when
+the image is headed for a vision model. `quality` applies (default 80):
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/", "format": "webp", "quality": 80}' \
+  "$WEBSNAP_URL/screenshot" -o shot.webp
+```
+
+Rendered DOM — `html: true` returns the post-JS DOM (`page.content()`)
+beside the image, in the same JSON envelope shape as `console: true`
+(`image`, `html`, `console`, `page_errors`, `final_url`, `elapsed_ms`;
+`console` stays `null` unless you also ask for it). Opt in per capture — a
+large page means a large reply:
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/", "html": true}' \
+  "$WEBSNAP_URL/screenshot" -o shot-with-dom.json
+```
+
 ### `POST /pdf`
 
 Body: `{url, format? (Letter|Legal|Tabloid|Ledger|A0–A5, default A4),
@@ -149,6 +173,32 @@ curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
   "$WEBSNAP_URL/pdf" -o page.pdf
 ```
 
+### `POST /accessibility`
+
+Textual accessibility tree of the rendered page (Playwright's
+`ariaSnapshot` — a YAML tree of roles and names), for callers who need
+content/structure ground truth without a vision call: "is the submit button
+present and enabled?" is one string search here, not an image read.
+
+Body: `{url, device? | viewport?, timeout_ms?, settle_ms?}` — exactly the
+common capture options; anything else is rejected (the tree is not a
+screenshot: no `full_page`, `selector`, or `format`). → JSON
+`{snapshot, final_url, elapsed_ms}`. Errors map exactly like `/screenshot`
+(blocked address 400, navigation failure 502, timeout 504). `settle_ms`
+waits after load before the tree is read, for pages that build their DOM
+over time.
+
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/"}' \
+  "$WEBSNAP_URL/accessibility" | jq -r .snapshot
+```
+
+Use the image for **layout** questions and the tree for **content and
+structure** questions; a DOM-heavy page answers both with one screenshot
+(`html: true`) plus one tree call.
+
 ### `GET /health`
 
 ```bash
@@ -163,6 +213,17 @@ The device preset list (name, viewport, DPR, mobile, touch, user agent):
 ```bash
 curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" "$WEBSNAP_URL/devices"
 ```
+
+### Caveat: challenge pages (datacenter IPs)
+
+Websnap renders what its **deploy host's network position** sees. From a
+datacenter IP range (most cloud/sprite hosts), Cloudflare-fronted and similar
+sites commonly serve a challenge page instead of the content — the capture
+faithfully shows the challenge, and that is the honest result. If a snapshot
+shows an interstitial, report it as a challenge page rather than treating
+it as the page's content. Operators who need residential-looking egress
+can front the service with a residential proxy or an exit node — an
+operator deployment decision, not a websnap feature.
 
 ## Deployment
 

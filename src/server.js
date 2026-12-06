@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { WebsnapError } from './errors.js'
-import { parseScreenshotBody, parsePdfBody, readJsonBody } from './validate.js'
+import { parseScreenshotBody, parsePdfBody, parseAccessibilityBody, readJsonBody } from './validate.js'
 import { assertAllowedHost } from './addresses.js'
 import { listDevices } from './devices.js'
 
@@ -34,6 +34,7 @@ export function createApp({ config, core }) {
     if (route === 'GET /devices') return sendJson(res, 200, { devices: listDevices() })
     if (route === 'POST /screenshot') return await handleScreenshot(req, res)
     if (route === 'POST /pdf') return await handlePdf(req, res)
+    if (route === 'POST /accessibility') return await handleAccessibility(req, res)
     throw new WebsnapError('not_found', 404, { path: req.url })
   }
 
@@ -49,10 +50,12 @@ export function createApp({ config, core }) {
       if (!res.writableEnded) controller.abort()
     })
     const result = await core.screenshot(request, { signal: controller.signal })
-    if (request.console) {
+    if (request.console || request.html) {
       return sendJson(res, 200, result)
     }
-    const contentType = request.format === 'jpeg' ? 'image/jpeg' : 'image/png'
+    const contentType = request.format === 'jpeg'
+      ? 'image/jpeg'
+      : request.format === 'webp' ? 'image/webp' : 'image/png'
     res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': result.length })
     res.end(result)
   }
@@ -69,6 +72,19 @@ export function createApp({ config, core }) {
     const result = await core.pdf(request, { signal: controller.signal })
     res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': result.length })
     res.end(result)
+  }
+
+  async function handleAccessibility(req, res) {
+    const parsed = parseAccessibilityBody(await readJsonBody(req))
+    if (!parsed.ok) throw new WebsnapError(parsed.code, 400, { field: parsed.field })
+    const request = parsed.req
+    await assertAllowedHost(request.url, { allowPrivate: config.allowPrivateAddresses })
+    const controller = new AbortController()
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort()
+    })
+    const result = await core.accessibility(request, { signal: controller.signal })
+    return sendJson(res, 200, result)
   }
 
   return (req, res) => {
