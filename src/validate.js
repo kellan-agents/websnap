@@ -82,7 +82,8 @@ export function parseScreenshotBody(raw) {
   if (!isPlainObject(raw)) return fail('body')
   const unknown = rejectUnknownKeys(raw, new Set([
   'url', 'device', 'viewport', 'full_page', 'selector', 'dark_mode',
-  'wait_until', 'timeout_ms', 'settle_ms', 'format', 'quality', 'console',
+    'wait_until', 'timeout_ms', 'settle_ms', 'format', 'quality', 'console',
+    'html',
   ]))
   if (unknown !== null) return fail(unknown, 'unknown_field')
 
@@ -110,10 +111,13 @@ export function parseScreenshotBody(raw) {
   if (!['load', 'domcontentloaded', 'networkidle'].includes(wait_until)) return fail('wait_until')
 
   const format = raw.format === undefined ? 'png' : raw.format
-  if (format !== 'png' && format !== 'jpeg') return fail('format')
+  if (format !== 'png' && format !== 'jpeg' && format !== 'webp') return fail('format')
 
   let quality = null
-  if (format === 'jpeg') {
+  // quality is a lossy-format knob: Playwright honors it for jpeg and webp
+  // and ignores it for png, so png rejects a supplied quality outright
+  // rather than silently accepting a no-op value.
+  if (format === 'jpeg' || format === 'webp') {
     quality = raw.quality === undefined ? 80 : raw.quality
     if (!Number.isInteger(quality) || quality < 1 || quality > 100) return fail('quality')
   } else if (raw.quality !== undefined) {
@@ -123,9 +127,12 @@ export function parseScreenshotBody(raw) {
   const console_ = raw.console === undefined ? false : raw.console
   if (typeof console_ !== 'boolean') return fail('console')
 
+  const html = raw.html === undefined ? false : raw.html
+  if (typeof html !== 'boolean') return fail('html')
+
   return {
     ok: true,
-    req: { url, device, viewport, full_page, selector, dark_mode, wait_until, timeout_ms, settle_ms, format, quality, console: console_ },
+    req: { url, device, viewport, full_page, selector, dark_mode, wait_until, timeout_ms, settle_ms, format, quality, console: console_, html },
   }
 }
 

@@ -39,7 +39,7 @@ const screenshotFailures = [
   ['console must be a real boolean', { url, console: 'true' }, 'console'],
   ['device must be a string', { url, device: 5 }, 'device'],
   ['selector must be a non-empty string', { url, selector: '' }, 'selector'],
-  ['format outside enum', { url, format: 'webp' }, 'format'],
+  ['format outside enum', { url, format: 'gif' }, 'format'],
   ['viewport device-pixel area over budget', { url, viewport: { width: 16384, height: 16384 } }, 'viewport'],
   ['viewport area over budget via dpr', { url, viewport: { width: 4096, height: 2048, device_scale_factor: 3 } }, 'viewport'],
   ['full_page with a viewport over the capture budget', { url, viewport: { width: 5000, height: 2048 }, full_page: true }, 'full_page'],
@@ -83,6 +83,7 @@ test('screenshot minimal body normalizes with all defaults', () => {
       format: 'png',
       quality: null,
       console: false,
+      html: false,
     },
   })
 })
@@ -91,6 +92,26 @@ test('screenshot jpeg body defaults quality to 80', () => {
   const result = parseScreenshotBody({ url, format: 'jpeg' })
   assert.equal(result.req.format, 'jpeg')
   assert.equal(result.req.quality, 80)
+})
+
+test('screenshot webp body defaults quality to 80', () => {
+  const result = parseScreenshotBody({ url, format: 'webp' })
+  assert.equal(result.req.format, 'webp')
+  assert.equal(result.req.quality, 80)
+})
+
+test('screenshot webp quality round-trips and keeps bounds', () => {
+  const result = parseScreenshotBody({ url, format: 'webp', quality: 100 })
+  assert.equal(result.req.quality, 100)
+  assertInvalid(parseScreenshotBody({ url, format: 'webp', quality: 0 }), 'quality')
+  assertInvalid(parseScreenshotBody({ url, format: 'webp', quality: 101 }), 'quality')
+})
+
+test('screenshot html flag defaults false and round-trips', () => {
+  const result = parseScreenshotBody({ url, html: true })
+  assert.equal(result.req.html, true)
+  assert.equal(parseScreenshotBody({ url }).req.html, false)
+  assertInvalid(parseScreenshotBody({ url, html: 'yes' }), 'html')
 })
 
 test('settle_ms zero is accepted and round-trips', () => {
@@ -140,7 +161,7 @@ test('screenshot explicit values round-trip', () => {
   }
   const { ok, req } = parseScreenshotBody(body)
   assert.equal(ok, true)
-  assert.deepEqual(req, { url, device: 'iPhone 15', viewport: null, full_page: true, selector: null, dark_mode: true, wait_until: 'networkidle', timeout_ms: 5000, settle_ms: 4000, format: 'jpeg', quality: 75, console: true })
+  assert.deepEqual(req, { url, device: 'iPhone 15', viewport: null, full_page: true, selector: null, dark_mode: true, wait_until: 'networkidle', timeout_ms: 5000, settle_ms: 4000, format: 'jpeg', quality: 75, console: true, html: false })
 })
 
 test('screenshot viewport normalizes optional fields', () => {
@@ -162,6 +183,7 @@ const pdfFailures = [
   ['viewport is absent from pdf bodies', { url, viewport: { width: 10, height: 10 } }, 'viewport', 'unknown_field'],
   ['format outside enum', { url, format: 'A6' }, 'format'],
   ['unknown key', { url, margin: 1 }, 'margin', 'unknown_field'],
+  ['html is absent from pdf bodies', { url, html: true }, 'html', 'unknown_field'],
   ['print_background must be boolean', { url, print_background: 'yes' }, 'print_background'],
 ]
 
