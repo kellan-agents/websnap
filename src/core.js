@@ -527,16 +527,23 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
 
       await assertLandingUrl(page, guards)
 
-      if (!plan.captureConsole) {
+      if (!plan.captureConsole && !plan.captureHtml) {
         return image
       }
-      return {
+      // The DOM is read after the post-capture landing check, so the html
+      // layer reports the page the image came from — captured AFTER the
+      // screenshot, like every other evidence layer in this envelope.
+      const envelope = {
         image: image.toString('base64'),
         console: logs,
         page_errors: pageErrors,
         final_url: page.url(),
         elapsed_ms: Date.now() - startedAt,
       }
+      if (plan.captureHtml) {
+        envelope.html = await page.content()
+      }
+      return envelope
       } finally {
         await context.close().catch(() => {})
       }

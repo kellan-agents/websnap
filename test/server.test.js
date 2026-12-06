@@ -148,6 +148,31 @@ test('console mode returns JSON carrying the core result', async () => {
   await s.stop()
 })
 
+test('html:true without console still returns the JSON envelope', async () => {
+  const s = await startServer({
+    coreOverrides: {
+      screenshot: async () => ({
+        image: Buffer.from('fakepng').toString('base64'),
+        html: '<html><body>rendered</body></html>',
+        console: null,
+        page_errors: null,
+        final_url: 'http://93.184.216.34/final',
+        elapsed_ms: 1,
+      }),
+    },
+  })
+  const { status, contentType, json } = await call(s.base, {
+    method: 'POST',
+    path: '/screenshot',
+    body: { url: 'http://93.184.216.34/', html: true },
+  })
+  assert.equal(status, 200)
+  assert.ok(contentType.startsWith('application/json'))
+  assert.equal(Buffer.from(json.image, 'base64').toString(), 'fakepng')
+  assert.equal(json.html, '<html><body>rendered</body></html>')
+  await s.stop()
+})
+
 test('device and viewport together is a 400 invalid_request', async () => {
   const s = await startServer()
   const { status, json } = await call(s.base, {

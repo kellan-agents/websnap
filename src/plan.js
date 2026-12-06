@@ -40,6 +40,7 @@ export function buildShotPlan(req) {
     selector: req.selector,
     settleMs: req.settle_ms,
     captureConsole: req.console,
+    captureHtml: req.html,
   }
 }
 

@@ -49,7 +49,7 @@ export function createApp({ config, core }) {
       if (!res.writableEnded) controller.abort()
     })
     const result = await core.screenshot(request, { signal: controller.signal })
-    if (request.console) {
+    if (request.console || request.html) {
       return sendJson(res, 200, result)
     }
     const contentType = request.format === 'jpeg'
