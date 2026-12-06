@@ -68,6 +68,13 @@ async function getFixture() {
           }, 2000)
           return
         }
+        if (req.url === '/redirect-a11y') {
+          // Redirect fixture: 302 to /a11y, for asserting the landing URL
+          // the proxy records when it follows server-side redirects itself.
+          res.writeHead(302, { Location: '/a11y' })
+          res.end()
+          return
+        }
         if (req.url === '/a11y') {
           // Accessibility fixture: a heading and a named button, so the
           // ariaSnapshot tree has distinctive roles and names to assert on.
@@ -556,6 +563,24 @@ test('webp screenshot produces real RIFF/WEBP bytes', async (t) => {
   assert.ok(Buffer.isBuffer(image))
   assert.equal(image.subarray(0, 4).toString('ascii'), 'RIFF')
   assert.equal(image.subarray(8, 12).toString('ascii'), 'WEBP')
+})
+
+test('accessibility final_url reports the post-redirect landing page under the proxy', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  // A permissive policy still wires the in-process egress proxy — the
+  // production path, where server-side redirects are followed by route.fetch
+  // and the response is fulfilled at the ORIGINAL request URL, so page.url()
+  // lags the true landing page (the known console-mode residual).
+  const core = createCore({ policy: { assertUrl: async () => {} } })
+  await core.start()
+  try {
+    const base = await getFixture()
+    const result = await core.accessibility({ url: `${base}redirect-a11y`, device: null, viewport: null, timeout_ms: 30000, settle_ms: 0 })
+    assert.ok(result.final_url.endsWith('/a11y'), `final_url must be the landing page, got ${result.final_url}`)
+  } finally {
+    await core.stop()
+  }
 })
 
 test('accessibility returns the fixture page tree', async (t) => {

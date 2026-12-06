@@ -110,6 +110,10 @@ function fakeChromium(overrides = {}) {
       calls.waitForTimeout.push(ms)
     },
     evaluate: async (fn) => (overrides.evaluate ? overrides.evaluate(fn) : { width: 100, height: 100 }),
+    content: async () => {
+      if (overrides.content) return overrides.content()
+      return '<html><body>fake rendered DOM</body></html>'
+    },
   }
   return {
     chromium: { launch: async (launchOpts) => {
@@ -244,6 +248,19 @@ test('console capture returns base64 image, logs, errors, final url, elapsed', a
   assert.equal(result.final_url, 'https://example.com/final')
   assert.equal(typeof result.elapsed_ms, 'number')
   assert.ok(result.elapsed_ms >= 0)
+})
+
+test('a DOM read that fails after the capture maps to capture_failed, not a raw error', async () => {
+  const { core } = await makeCore({ content: () => { throw new Error('target closed') } })
+  await assertRejectsWith(core.screenshot(shot({ url, html: true })), { code: 'capture_failed', status: 502 })
+})
+
+test('html capture returns the rendered DOM in the envelope', async () => {
+  const { core } = await makeCore()
+  const result = await core.screenshot(shot({ url, html: true }))
+  assert.equal(result.html, '<html><body>fake rendered DOM</body></html>')
+  assert.equal(Buffer.from(result.image, 'base64').toString(), 'fakepng')
+  assert.equal(result.console, null)
 })
 
 test('a selector shot requests the element screenshot', async () => {

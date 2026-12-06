@@ -545,7 +545,15 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
         elapsed_ms: Date.now() - startedAt,
       }
       if (plan.captureHtml) {
-        envelope.html = await page.content()
+        // The DOM read is a capture-phase step like the screenshot itself: a
+        // page that self-navigates or tears down between the landing check
+        // and this read must map to capture_failed 502, never a raw 500.
+        try {
+          envelope.html = await page.content()
+        } catch (err) {
+          if (err instanceof WebsnapError) throw err
+          throw new WebsnapError('capture_failed', 502, null)
+        }
       }
       return envelope
       } finally {
@@ -636,7 +644,12 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
         await assertLandingUrl(page, guards)
         return {
           snapshot,
-          final_url: page.url(),
+          // The proxy fulfills server-side redirects at the ORIGINAL request
+          // URL, so page.url() lags the true landing page (the documented
+          // console-mode residual) — this new endpoint reports the
+          // proxy-recorded landing URL, which is also what the landing check
+          // validates, from day one.
+          final_url: guards.landingUrl ?? page.url(),
           elapsed_ms: Date.now() - startedAt,
         }
       } finally {
