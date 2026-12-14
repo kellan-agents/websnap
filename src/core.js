@@ -54,7 +54,7 @@ export function probeChromium() {
 // a context.route handler BEFORE it is sent (WebSocket handshakes in a
 // routeWebSocket handler); blocked requests are aborted, so the internal
 // target never sees them.
-export function createCore({ chromium, policy, concurrency = 1 } = {}) {
+export function createCore({ chromium, policy: policyDefault, concurrency = 1 } = {}) {
   const engine = chromium ?? playwrightChromium
   const queue = createQueue({ capacity: 8 * concurrency, concurrency })
   let browser = null
@@ -118,7 +118,7 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
     },
 
     screenshot(req, opts) {
-      return queue.run(() => screenshotJob(req, opts?.signal))
+      return queue.run(() => screenshotJob(req, opts?.signal, opts?.policy))
     },
 
     pdf(req, opts) {
@@ -130,7 +130,12 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
     },
   }
 
-  async function newPage(contextOptions, guards) {
+  // jobPolicy: an optional PER-JOB policy override (the anonymous preview
+  // endpoints use a confinement policy stricter than the global one). When
+  // absent, the core's construction-time policy applies — the authenticated
+  // routes' behavior is exactly as before.
+  async function newPage(contextOptions, guards, jobPolicy) {
+    const policy = jobPolicy ?? policyDefault
     await ensureBrowser()
     if (browser === null) {
       throw new WebsnapError('not_started', 500, null)
@@ -204,7 +209,10 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
           let postData = request.postDataBuffer() ?? undefined
         try {
           try {
-            await policy.assertUrl(url)
+            // The method rides along so a policy can refuse non-GET/HEAD
+            // requests (the preview confinement policy does); the address
+            // policy ignores it.
+            await policy.assertUrl(url, { method })
           } catch {
             recordBlocked(url)
             await safeAbort()
@@ -258,14 +266,10 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
               await safeAbort()
               return
             }
+            // Compute the hop's method BEFORE the policy check: the check
+            // judges the request that would actually be made (POST converts
+            // to GET on 301/302, always on 303).
             const next = new URL(location, url).toString()
-            try {
-              await policy.assertUrl(next)
-            } catch {
-              recordBlocked(next)
-              await safeAbort()
-              return
-            }
             const crossOrigin = new URL(next).origin !== new URL(url).origin
             let hopMethod = method
             let hopData = postData
@@ -279,6 +283,13 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
             }
             if (crossOrigin) {
               for (const h of ['authorization', 'cookie', 'proxy-authorization']) delete hopHeaders[h]
+            }
+            try {
+              await policy.assertUrl(next, { method: hopMethod })
+            } catch {
+              recordBlocked(next)
+              await safeAbort()
+              return
             }
             url = next
             method = hopMethod
@@ -334,7 +345,8 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
   // final fetched URL of navigations (guards.landingUrl) and that is the
   // authoritative landing URL; page.url() is checked alongside it for what
   // a post-load JavaScript navigation leaves in the address bar.
-  function assertLandingUrl(page, guards) {
+  function assertLandingUrl(page, guards, jobPolicy) {
+    const policy = jobPolicy ?? policyDefault
     if (policy === undefined) return
     return policy.assertUrl(guards.landingUrl ?? page.url())
   }
@@ -406,7 +418,7 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
     }
   }
 
-  async function screenshotJob(req, signal) {
+  async function screenshotJob(req, signal, jobPolicy) {
     const plan = buildShotPlan(req)
     const startedAt = Date.now()
     const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
@@ -418,7 +430,7 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
     return await runBounded(req, signal, async (state) => {
       let created
       try {
-        created = await newPage(plan.contextOptions, guards)
+        created = await newPage(plan.contextOptions, guards, jobPolicy)
       } catch (err) {
         // A setup failure outside the page (route registration, page
         // creation) is a server-side capture failure, not a client error
@@ -445,7 +457,7 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
         page.on('pageerror', (e) => pageErrors.push(String(e)))
       }
       const response = await gotoOr502(page, req, plan.gotoOptions, guards)
-      await assertLandingUrl(page, guards)
+      await assertLandingUrl(page, guards, jobPolicy)
       // R4-G: capture_failed is for interruptions DURING the capture — an
       // earlier aborted navigation must not claim a later selector error.
       guards.blocked.length = 0
@@ -529,7 +541,7 @@ export function createCore({ chromium, policy, concurrency = 1 } = {}) {
         }
       }
 
-      await assertLandingUrl(page, guards)
+      await assertLandingUrl(page, guards, jobPolicy)
 
       if (!plan.captureConsole && !plan.captureHtml) {
         return image
