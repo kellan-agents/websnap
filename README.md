@@ -246,9 +246,10 @@ curl -sS "$WEBSNAP_URL/preview/example.json"          # sanitized diagnostics
   `viewport=phone` (390×844, DPR 1, mobile+touch, default) or
   `viewport=desktop` (1280×800). `settle_ms` (0–10000, default from the
   alias config, default 1000) waits after load before the capture.
-  `fresh=1` skips the short server-side cache for a genuinely fresh render.
-  Unknown or repeated query keys are refused — there is no open-ended
-  parameter space.
+  `fresh=1` skips the short server-side cache for a genuinely fresh render
+  (concurrent identical requests still coalesce — an in-flight render is by
+  definition fresh). Unknown or repeated query keys are refused — there is
+  no open-ended parameter space.
 - **`GET /preview/<alias>.json`** → diagnostics for the same render:
   `{ok, alias, viewport, settle_ms, http_status, status_text, console,
   page_errors, elapsed_ms, rendered_at}` — navigation status and
@@ -277,7 +278,10 @@ the render is cancelled like any other job.
 
 Only register aliases whose content is intentionally public: anyone who can
 reach the service can render (and read the diagnostics of) every configured
-alias. Aliases must not point at capability-URL sites or anything private —
+alias — and while there is no listing endpoint, alias *names* are not secret
+once the feature is enabled (a probe distinguishes a known alias from an
+unknown one; the startup log prints them to the operator's stdout). Aliases
+must not point at capability-URL sites or anything private —
 the confinement policy protects *others* from the rendered page, it does not
 make a private target suitable for anonymous rendering.
 
