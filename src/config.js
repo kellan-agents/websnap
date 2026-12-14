@@ -1,3 +1,5 @@
+import { parsePreviewsConfig } from './previews.js'
+
 export function loadConfig(env) {
   const token = (env.WEBSNAP_TOKEN ?? '').trim()
   if (token === '') {
@@ -15,11 +17,19 @@ export function loadConfig(env) {
     }
     concurrency = Number(concurrencyRaw)
   }
+  // Anonymous preview rendering is only safe on a placement where nothing
+  // private answers; it must not activate on a deployment that lifted the
+  // private-address refusal (issue #15).
+  const previews = parsePreviewsConfig(env.WEBSNAP_PREVIEWS)
+  if (previews !== null && env.ALLOW_PRIVATE_ADDRESSES === 'true') {
+    throw new Error('WEBSNAP_PREVIEWS cannot be used with ALLOW_PRIVATE_ADDRESSES=true: anonymous preview renders must not be able to reach private addresses. Refusing to start.')
+  }
   return {
     port,
     token,
     allowPrivateAddresses: env.ALLOW_PRIVATE_ADDRESSES === 'true',
     allowLocalListeners: env.WEBSNAP_ALLOW_LOCAL_LISTENERS === '1' || env.WEBSNAP_ALLOW_LOCAL_LISTENERS === 'true',
     concurrency,
+    previews,
   }
 }
