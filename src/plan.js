@@ -41,6 +41,11 @@ export function buildShotPlan(req) {
     settleMs: req.settle_ms,
     captureConsole: req.console,
     captureHtml: req.html,
+    // Capture caps: null means uncaptured-length (every authenticated job);
+    // the preview service sets integer caps so a hostile target page cannot
+    // grow the arrays without bound (panel round 2, Ergo F2).
+    consoleCap: req.console_cap ?? null,
+    pageErrorCap: req.page_error_cap ?? null,
   }
 }
 

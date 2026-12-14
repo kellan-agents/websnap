@@ -3,6 +3,7 @@ import { WebsnapError } from './errors.js'
 import { parseScreenshotBody, parsePdfBody, parseAccessibilityBody, readJsonBody } from './validate.js'
 import { assertAllowedHost } from './addresses.js'
 import { listDevices } from './devices.js'
+import { createPreviewService } from './previews.js'
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload)
@@ -13,8 +14,38 @@ function sendJson(res, status, payload) {
   res.end(body)
 }
 
-export function createApp({ config, core }) {
+export function createApp({ config, core, previewBasePolicy, previewLimits }) {
   const tokenHash = createHash('sha256').update(config.token).digest()
+
+  // Anonymous preview endpoints, only when the operator configured aliases
+  // (WEBSNAP_PREVIEWS). The preview renders compose the confinement policy
+  // with the SAME address policy the authenticated routes enforce.
+  // Defence in depth: loadConfig enforces the same combination, but a
+  // programmatic embedder constructing createApp directly gets the same
+  // refusal — previews never activate beside lifted private addresses or on
+  // a core too small to keep a slot free for authenticated captures.
+  if (config.previews != null) {
+    if (config.allowPrivateAddresses === true) {
+      throw new Error('WEBSNAP_PREVIEWS cannot be used with ALLOW_PRIVATE_ADDRESSES=true: anonymous preview renders must not be able to reach private addresses. Refusing to construct the app.')
+    }
+    const c = config.concurrency ?? 1
+    if (!Number.isInteger(c) || c < 2) {
+      throw new Error('WEBSNAP_PREVIEWS requires WEBSNAP_CONCURRENCY >= 2: at lower concurrency a single anonymous preview render would hold the only render slot and delay every authenticated capture behind it. Refusing to construct the app.')
+    }
+  }
+  // Preview admission derives from the core's capacity: previews occupy at
+  // most concurrency-1 (capped at 2) render slots, so at least one slot
+  // always remains for authenticated captures (panel round 3, DeepSeek F1).
+  const previewService = config.previews
+    ? createPreviewService({
+        targets: config.previews,
+        basePolicy:
+          previewBasePolicy ??
+          { assertUrl: (url) => assertAllowedHost(url, { allowPrivate: config.allowPrivateAddresses }) },
+        core,
+        limits: previewLimits ?? { maxConcurrent: Math.min(2, (config.concurrency ?? 2) - 1) },
+      })
+    : null
 
   function authorized(req) {
     const match = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')
@@ -26,6 +57,12 @@ export function createApp({ config, core }) {
   }
 
   async function handle(req, res) {
+    // Preview routes are the ONE unauthenticated surface, and they exist
+    // only when configured. When previews are disabled, /preview/* falls
+    // through to the token gate below, exactly like any unknown path.
+    if (previewService !== null && (req.url.split('?')[0] + '/').startsWith('/preview/')) {
+      return previewService.handle(req, res)
+    }
     if (!authorized(req)) {
       return sendJson(res, 401, { error: 'unauthorized', detail: null })
     }

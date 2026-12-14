@@ -39,9 +39,12 @@ try {
   }
   const core = createCore({ policy, concurrency: config.concurrency })
   await core.start()
-  const server = http.createServer(createApp({ config, core }))
+  const server = http.createServer(createApp({ config, core, previewBasePolicy: policy }))
   server.listen(config.port)
   console.log(`websnap listening on port ${config.port}`)
+  if (config.previews !== null) {
+    console.log(`websnap: anonymous preview aliases enabled: ${[...config.previews.keys()].sort().join(', ')}`)
+  }
 
   let shuttingDown = false
   function shutdown() {

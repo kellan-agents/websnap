@@ -36,6 +36,7 @@ where a Chromium is installed.
 | `WEBSNAP_TOKEN` | — | **Required.** Bearer token clients must present; the service refuses to start without it, so it never runs open. Generate one with `openssl rand -hex 32` and distribute it via an env file or secret store — never paste tokens into command lines, transcripts, or logs. |
 | `ALLOW_PRIVATE_ADDRESSES` | unset (`false`) | Set to `true` to allow private/LAN/link-local targets (e.g. internal dev servers). Loopback is never allowed, regardless of this flag. |
 | `WEBSNAP_CONCURRENCY` | `1` | How many pages render at once, as an integer 1–16 (recommended 2–4). The service refuses to start on any other value. See [Concurrency](#concurrency). |
+| `WEBSNAP_PREVIEWS` | unset (disabled) | Optional alias map for the anonymous GET preview endpoints, as JSON — see [Anonymous GET previews](#anonymous-get-previews-opt-in). Invalid configuration refuses to start, and the variable is refused outright when `ALLOW_PRIVATE_ADDRESSES=true` or when `WEBSNAP_CONCURRENCY` is below 2 (a single anonymous render would otherwise be able to hold the only render slot). |
 
 Start: `WEBSNAP_TOKEN=<token> node src/main.js`
 
@@ -223,6 +224,101 @@ The device preset list (name, viewport, DPR, mobile, touch, user agent):
 curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" "$WEBSNAP_URL/devices"
 ```
 
+### Anonymous GET previews (opt-in)
+
+**Disabled by default.** Set `WEBSNAP_PREVIEWS` to a JSON object mapping
+aliases to deliberately-public targets, and websnap serves fresh rendered
+screenshots of exactly those targets to anonymous callers — for vision
+capability that can make ordinary HTTPS GETs but cannot send headers or POST
+bodies (chat agents, documentation checkers):
+
+```bash
+export WEBSNAP_CONCURRENCY=4   # previews require >= 2
+export WEBSNAP_PREVIEWS='{"example":{"url":"https://example.com/preview/"}}'
+```
+
+```bash
+curl -sS "$WEBSNAP_URL/preview/example.png" -o shot.png
+curl -sS "$WEBSNAP_URL/preview/example.png?viewport=desktop&settle_ms=2500" -o shot.png
+curl -sS "$WEBSNAP_URL/preview/example.json"          # sanitized diagnostics
+```
+
+- **`GET /preview/<alias>.png`** → PNG bytes at a fixed preset:
+  `viewport=phone` (390×844, DPR 1, mobile+touch, default) or
+  `viewport=desktop` (1280×800). `settle_ms` (0–10000, default from the
+  alias config, default 1000) waits after load before the capture.
+  `fresh=1` skips the short server-side cache for a genuinely fresh render
+  (concurrent identical requests still coalesce — an in-flight render is by
+  definition fresh). Unknown or repeated query keys are refused — there is
+  no open-ended parameter space.
+- **`GET /preview/<alias>.json`** → diagnostics for the same render:
+  `{ok, alias, viewport, settle_ms, http_status, status_text, console,
+  page_errors, elapsed_ms, rendered_at}` — navigation status and
+  console/page errors, capped and truncated with every URL redacted.
+  Never rendered again from cache. **Read the operator note below before
+  pointing this at anything but a deliberately-public page.**
+- `HEAD` (and every other method) answers `405` without starting Chromium.
+
+**Targets are operator config, not caller input.** Each alias is frozen at startup to one `https://` URL with no credentials,
+query, or fragment, whose path must end in `/` and be canonical (dot
+segments that URL parsing would normalize away are refused — they would
+silently widen the approved prefix). A whole-origin target (path exactly
+`/`) requires `"origin_wide": true` — an explicit acceptance that the
+entire origin is deliberately public, which is only safe on a dedicated
+origin, never on a shared host. Every render runs the normal screenshot pipeline with
+a policy stricter than the default: every request the page makes —
+navigation, redirect hops, subresources — must stay inside the target's
+exact origin and under its approved path prefix, with `GET`/`HEAD` as the
+only methods; WebSocket handshakes are refused outright. Cross-origin
+subresources and redirects out of the prefix never leave the process.
+
+**Anonymous ≠ unbounded.** Each response carries `Cache-Control: no-store`,
+`Referrer-Policy: no-referrer`, `nosniff`, and `noindex`; errors are generic
+codes with no URLs echoed. Renders are rate-limited (6/alias/minute, 18
+per minute globally → `429` with `Retry-After`), concurrent identical
+requests coalesce into one render, successful PNGs are cached ≤15 s, and a
+small admission cap (2 running + 4 waiting previews → `503`) keeps a flood
+of anonymous GETs — crawlers and prefetchers included — from starving the
+authenticated queue. Previews require `WEBSNAP_CONCURRENCY` ≥ 2, and their
+admission cap derives from it: at most `min(2, concurrency−1)` preview
+renders run at once, so **at least one render slot always stays free for
+authenticated captures**. The honest residual: an authenticated capture can
+still *queue* behind up to that many preview renders — a delay bounded by
+the alias timeout, seconds on a healthy target. When the last caller of a
+coalesced render disconnects, the render is cancelled like any other job.
+Diagnostics captures are capped at collection (200 console entries / 50
+page errors), and every URL in a diagnostic entry — including
+protocol-relative and mixed-case spellings, and the status text — is
+replaced with `[url]` before it is returned.
+
+Only register aliases whose content is intentionally public: anyone who can
+reach the service can render (and read the diagnostics of) every configured
+alias — and while there is no listing endpoint, alias *names* are not secret
+once the feature is enabled (a probe distinguishes a known alias from an
+unknown one; the startup log prints them to the operator's stdout). Aliases
+must not point at capability-URL sites or anything private —
+the confinement policy protects *others* from the rendered page, it does not
+make a private target suitable for anonymous rendering.
+
+**Operator note — the diagnostics endpoint republishes the target page's own
+console output** (URLs redacted, entries capped). That is the point — a
+browserless agent diagnosing *your* public page — but it means a compromised
+target page could use diagnostics to publish anything it logs. Note the
+honest equivalence: a compromised page can equally draw anything into the
+pixels of its own screenshot, so hardening diagnostics beyond URL redaction
+buys no real boundary — the guard is the same one the issue names: only
+register deliberately-public targets.
+
+Two smaller properties, stated plainly: the `X-Preview-Cache: hit|miss`
+response header tells the caller whether the PNG came from the ≤15 s cache
+(it also means one anonymous caller can observe that someone requested the
+same alias+viewport+settle recently — accepted telemetry, not a secret), and
+cache hits are bounded by bandwidth only, so an unauthenticated flood of
+repeated GETs is a job for whatever fronts the service (CDN, platform
+router), not the rate limiter. Disconnects cancel a shared render only when
+the connection actually closes — a client that walks away without closing
+lets its bounded render finish, like any authenticated capture.
+
 ### Caveat: challenge pages (datacenter IPs)
 
 Websnap renders what its **deploy host's network position** sees. From a
@@ -336,8 +432,11 @@ for something the placement already says is not there:
 - **WebRTC UDP is disabled by a launch flag** — the one browser channel that
   never enters any HTTP layer: `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`
   (a regression test asserts a loopback STUN listener receives zero
-  packets). That is a flag, not the proxy; do not build a stronger claim on
-  it.
+  packets). **QUIC is disabled the same way** (`--disable-quic`): WebTransport
+  rides HTTP/3 and neither `context.route` nor `routeWebSocket` intercepts
+  it, so without the flag a rendered page could open a WebTransport session
+  to any public origin that the policy never sees. Both are flags, not the
+  proxy; do not build a stronger claim on them.
 - **The Chromium sandbox is on** (`chromiumSandbox: true`; Playwright's
   default is an unsandboxed browser), popups are closed as they open, a
   dead browser is relaunched automatically, and `timeout_ms` bounds the
@@ -348,6 +447,11 @@ for something the placement already says is not there:
   width and height are measured and the capture is clipped to the measured
   size, so a page that grows after the check cannot exceed the budget), and
   an unhandled rejection logs and exits so the supervisor restarts cleanly.
+  **One honest caveat:** the bound does **not** cover console/page-error
+  capture for authenticated jobs — those arrays grow with whatever the page
+  logs over the visit, bounded only by `timeout_ms`. The anonymous preview
+  jobs cap capture at collection (200 console entries / 50 page errors)
+  precisely because their trigger is unauthenticated.
   **The response cap bounds what a page may render, not transient fetch
   memory:** the proxy fetch buffers a body before it can be refused, so an
   honest 2 GiB `content-length` briefly costs ~2 GiB — and a body with no
@@ -363,6 +467,15 @@ for something the placement already says is not there:
   monitor, and it only sees loopback and wildcard listeners, not other
   interfaces. The Dockerfile pins the base image by digest and runs as a
   non-root user.
+- **Anonymous preview endpoints (opt-in) inherit all of this and tighten it** —
+  see [Anonymous GET previews](#anonymous-get-previews-opt-in). They are
+  disabled unless `WEBSNAP_PREVIEWS` is set, refuse to activate alongside
+  `ALLOW_PRIVATE_ADDRESSES=true`, and render only operator-configured
+  https targets under a per-target origin-and-path confinement that also
+  applies to every redirect hop and subresource, with the address policy
+  composed underneath. The same residuals (DNS-rebinding window, transient
+  fetch memory, Worker-context WebSocket coverage) apply to preview renders
+  as they do to authenticated ones.
 - **What this is not:** a hard network isolation guarantee. A DNS answer can
   still change between the proxy's policy check and its own fetch (both go
   through the host resolver, so the window is in-process and tiny, but not

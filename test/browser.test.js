@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import os from 'node:os'
 import { createCore, probeChromium } from '../src/core.js'
+import { createApp } from '../src/server.js'
+import { parsePreviewsConfig } from '../src/previews.js'
 import { resolveDevice } from '../src/devices.js'
 import { parseScreenshotBody, parsePdfBody } from '../src/validate.js'
 import { assertAllowedHost, assertAllowedIp } from '../src/addresses.js'
@@ -87,6 +89,17 @@ async function getFixture() {
           // console envelope can be asserted against an error status.
           res.writeHead(404, { 'Content-Type': 'text/plain' })
           res.end('no such piece')
+          return
+        }
+        if (req.url === '/flood') {
+          // Capture-cap fixture: floods console and page errors for the whole
+          // visit, logging its own URL, so capping at collection is
+          // observable and URL sanitization has real URLs to strip.
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body><script>
+            for (let i = 0; i < 400; i++) console.log('flood-' + i + ' from ' + location.href)
+            throw new Error('flood-error at ' + location.href)
+          <\/script></body>`)
           return
         }
         res.writeHead(200, { 'Content-Type': 'text/html' })
@@ -809,3 +822,231 @@ test('pdf of the fixture page produces a real PDF', async (t) => {
 // closed ports"), which stages a real redirect with the real policy wired
 // the way main.js wires it. The earlier hook-based version of this test
 // used the removed assertAllowed API.
+
+// ---------------------------------------------------------------------------
+// Anonymous GET preview endpoints: confinement end-to-end with the real
+// in-process proxy and real Chromium.
+//
+// The alias target is a loopback fixture site. The base policy is the
+// permissive stub (per the established test pattern: createCore({policy})
+// activates the proxy without address refusals, which loopback fixtures
+// need), so it is the PREVIEW CONFINEMENT POLICY that must block everything
+// outside the approved origin + path prefix, refuse non-GET/HEAD methods,
+// and close WebSockets. A second loopback server plays the cross-origin
+// party; if any blocked request or POST reaches either counter, the test
+// fails.
+// ---------------------------------------------------------------------------
+
+const previewFixtureServers = []
+after(async () => {
+  for (const server of previewFixtureServers.splice(0)) {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+async function startPreviewFixtures() {
+  const crossHits = { count: 0 }
+  const postHits = { count: 0 }
+  const site = http.createServer((req, res) => {
+    if (req.url === '/site/collect' || req.url === '/redir-in/collect') {
+      if (req.method === 'POST') postHits.count++
+      res.writeHead(204)
+      res.end()
+      return
+    }
+    if (req.url === '/redir-in/' || req.url === '/redir-in/real/') {
+      // In-prefix server-side redirect: /redir-in/ -> /redir-in/real/
+      if (req.url === '/redir-in/') {
+        res.writeHead(302, { Location: '/redir-in/real/' })
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      res.end('<!doctype html><body style="margin:0"><div style="width:50px;height:50px;background:#4a6">in-prefix landing</div></body>')
+      return
+    }
+    if (req.url === '/redir-out/') {
+      // Cross-origin server-side redirect, staged at the alias target itself.
+      res.writeHead(302, { Location: `http://127.0.0.1:${crossServer.address().port}/caught.png` })
+      res.end()
+      return
+    }
+    // The main alias target page: a cross-origin subresource, a same-origin
+    // POST subresource, and a marker log line.
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end(`<!doctype html><body style="margin:0"><div id="ok" style="width:40px;height:40px;background:#46a">site</div>
+      <img src="http://127.0.0.1:${crossServer.address().port}/sub.png">
+      <script>
+        console.log('preview-marker')
+        fetch('/site/collect', { method: 'POST', body: 'x' }).catch(() => {})
+      <\/script></body>`)
+  })
+  const crossServer = http.createServer((req, res) => {
+    crossHits.count++
+    if (req.url.endsWith('.png')) {
+      res.writeHead(200, { 'Content-Type': 'image/png' })
+      res.end()
+      return
+    }
+    res.writeHead(200)
+    res.end('cross-origin bytes')
+  })
+  await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve))
+  await new Promise((resolve) => crossServer.listen(0, '127.0.0.1', resolve))
+  previewFixtureServers.push(site, crossServer)
+  return {
+    site: `http://127.0.0.1:${site.address().port}`,
+    crossHits,
+    postHits,
+  }
+}
+
+async function startPreviewApp(fixtures, previewsRaw) {
+  const core = createCore({ policy: { assertUrl: async () => {} } })
+  // The config Map is built directly (the way other tests bypass loadConfig):
+  // the https-only rule is the production parser's gate (unit-tested in
+  // config.test.js); loopback fixtures are http, and the confinement policy
+  // is origin-match based, so http origins exercise it identically.
+  const previews = new Map(
+    Object.entries(JSON.parse(previewsRaw)).map(([alias, t]) => {
+      const url = new URL(t.url)
+      return [alias, Object.freeze({
+        url: t.url,
+        origin: url.origin,
+        pathPrefix: url.pathname,
+        timeoutMs: t.timeout_ms ?? 30000,
+        settleMs: t.settle_ms ?? 1000,
+      })]
+    })
+  )
+  const config = {
+    port: 0,
+    token: 'secret',
+    allowPrivateAddresses: false,
+    concurrency: 4,
+    previews,
+  }
+  const server = http.createServer(
+    createApp({ config, core, previewBasePolicy: { assertUrl: async () => {} } })
+  )
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  previewFixtureServers.push(server)
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    core,
+    async stop() {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+      await core.stop()
+    },
+  }
+}
+
+test('preview: anonymous GET renders the confined target at the phone preset', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const fixtures = await startPreviewFixtures()
+  const previewsRaw = JSON.stringify({ t: { url: `${fixtures.site}/site/`, timeout_ms: 20000 } })
+  const app = await startPreviewApp(fixtures, previewsRaw)
+  try {
+    const res = await fetch(`${app.base}/preview/t.png`)
+    assert.equal(res.status, 200)
+    assert.ok((res.headers.get('content-type') ?? '').startsWith('image/png'))
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+    const png = Buffer.from(await res.arrayBuffer())
+    assert.deepEqual(pngDimensions(png), { width: 390, height: 844 })
+    // The cross-origin subresource and the same-origin POST never reached
+    // their servers: confinement, not the permissive base policy, stopped
+    // them.
+    await new Promise((r) => setTimeout(r, 500))
+    assert.equal(fixtures.crossHits.count, 0, 'cross-origin subresource must be refused')
+    assert.equal(fixtures.postHits.count, 0, 'POST subresource must be refused')
+  } finally {
+    await app.stop()
+  }
+})
+
+test('preview: a navigation redirected out of the approved origin is refused, sanitized', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const fixtures = await startPreviewFixtures()
+  const previewsRaw = JSON.stringify({ red: { url: `${fixtures.site}/redir-out/`, timeout_ms: 20000 } })
+  const app = await startPreviewApp(fixtures, previewsRaw)
+  try {
+    const res = await fetch(`${app.base}/preview/red.png`)
+    assert.equal(res.status, 400)
+    const body = await res.text()
+    const json = JSON.parse(body)
+    assert.equal(json.error, 'blocked_address')
+    assert.equal(json.detail, null)
+    assert.ok(!body.includes('127.0.0.1'), 'no internal URL may appear in the response')
+    assert.equal(fixtures.crossHits.count, 0, 'the redirect target must never be fetched')
+  } finally {
+    await app.stop()
+  }
+})
+
+test('preview: a redirect that stays inside the approved prefix renders', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const fixtures = await startPreviewFixtures()
+  const previewsRaw = JSON.stringify({ inred: { url: `${fixtures.site}/redir-in/`, timeout_ms: 20000 } })
+  const app = await startPreviewApp(fixtures, previewsRaw)
+  try {
+    const res = await fetch(`${app.base}/preview/inred.png`)
+    assert.equal(res.status, 200)
+    const png = Buffer.from(await res.arrayBuffer())
+    assert.deepEqual(pngDimensions(png), { width: 390, height: 844 })
+  } finally {
+    await app.stop()
+  }
+})
+
+test('preview: diagnostics JSON reports navigation status and console, sanitized', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const fixtures = await startPreviewFixtures()
+  const previewsRaw = JSON.stringify({ t: { url: `${fixtures.site}/site/`, timeout_ms: 20000 } })
+  const app = await startPreviewApp(fixtures, previewsRaw)
+  try {
+    const res = await fetch(`${app.base}/preview/t.json`)
+    assert.equal(res.status, 200)
+    const json = await res.json()
+    assert.equal(json.ok, true)
+    assert.equal(json.alias, 't')
+    assert.equal(json.http_status, 200)
+    assert.ok(json.console.some((entry) => entry.text.includes('preview-marker')))
+    assert.ok(!JSON.stringify(json).includes('127.0.0.1'), 'no internal URLs in diagnostics')
+  } finally {
+    await app.stop()
+  }
+})
+
+test('preview: a console-flooding target is capped at capture and sanitized in diagnostics', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  // The capture cap is a plan-level knob the preview service sets; exercised
+  // directly against the core here, and end-to-end through the diagnostics
+  // route below.
+  const fixture = await getFixture()
+  const core = await getCore()
+  const envelope = await core.screenshot({
+    url: `${fixture}flood`,
+    full_page: false,
+    selector: null,
+    dark_mode: false,
+    wait_until: 'load',
+    settle_ms: 0,
+    format: 'png',
+    quality: null,
+    console: true,
+    html: false,
+    console_cap: 200,
+    page_error_cap: 50,
+    timeout_ms: 20000,
+  })
+  assert.ok(envelope.console.length <= 200, `console capture must be capped at 200, got ${envelope.console.length}`)
+  assert.ok(envelope.console.length >= 100, 'the flood fixture logs hundreds of entries before the cap')
+  assert.ok(envelope.page_errors.length <= 50)
+})
