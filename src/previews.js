@@ -234,20 +234,22 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
   const inFlight = new Map()
 
   // Admission: a small semaphore so previews can never fill the shared core
-  // queue. Beyond maxConcurrent running + maxWaiting queued, refuse.
+  // queue. Beyond maxConcurrent running + maxWaiting queued, refuse. A slot
+  // hands off exactly once per release — releaseSlot() increments for the
+  // waiter it wakes, and the waiter's own path does NOT increment again (the
+  // double increment wedged the counter permanently under sustained
+  // contention; panel review finding F1).
   let running = 0
   const waiters = []
   function acquireSlot() {
-    if (running < L.maxConcurrent) {
+    if (running < L.maxConcurrent && waiters.length === 0) {
       running++
       return Promise.resolve()
     }
     if (waiters.length >= L.maxWaiting) {
       return Promise.reject(new WebsnapError('busy', 503, null))
     }
-    return new Promise((resolve) => waiters.push(resolve)).then(() => {
-      running++
-    })
+    return new Promise((resolve) => waiters.push(resolve))
   }
   function releaseSlot() {
     running--
@@ -279,22 +281,26 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
     res.end(png)
   }
 
-  function sanitizeError(err) {
-    // Deliberately silent on the non-WebsnapError path: an unexpected
-    // internal error's message could name internal URLs, and preview errors
-    // must never leak anything beyond the generic code.
-    if (err instanceof WebsnapError) {
-      return new WebsnapError(err.code, err.status, null)
-    }
-    return new WebsnapError('internal', 500, null)
-  }
-
   function startRender(alias, kind, opts, key) {
     const controller = new AbortController()
     const entry = { refs: 0, controller, promise: null }
     entry.promise = (async () => {
       await acquireSlot()
       try {
+        // A queued request whose client vanished while waiting for the slot
+        // must not burn one: the abort is already on the controller, and the
+        // render below would reject immediately anyway (panel finding F3).
+        if (controller.signal.aborted) {
+          throw new WebsnapError('cancelled', 499, null)
+        }
+        // Rate limiting sits AFTER admission so a flood refused with 503
+        // never consumes a legitimate caller's render tokens (panel finding
+        // F4). check-then-record is atomic (no await between them).
+        const retryAfterMs = limiterCheck(alias)
+        if (retryAfterMs !== null) {
+          throw new WebsnapError('rate_limited', 429, { retry_after_ms: retryAfterMs })
+        }
+        limiterRecord(alias)
         const target = targets.get(alias)
         return await core.screenshot(
           {
@@ -385,13 +391,6 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
       }
       let entry = inFlight.get(key)
       if (entry === undefined) {
-        const retryAfterMs = limiterCheck(alias)
-        if (retryAfterMs !== null) {
-          return sendJson(res, 429, { error: 'rate_limited', detail: null }, {
-            'Retry-After': String(Math.max(1, Math.ceil(retryAfterMs / 1000))),
-          })
-        }
-        limiterRecord(alias)
         entry = startRender(alias, kind, opts, key)
         inFlight.set(key, entry)
       }
@@ -403,9 +402,15 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
       }
       return sendJson(res, 200, buildDiagnostics(alias, opts, result))
     } catch (err) {
-      const e = sanitizeError(err)
-      if (e.code === 'cancelled') return // the client is already gone
-      sendJson(res, e.status, { error: e.code, detail: null })
+      if (err instanceof WebsnapError && err.code === 'cancelled') return // the client is already gone
+      const e = err instanceof WebsnapError ? err : new WebsnapError('internal', 500, null)
+      // Retry-After comes from the error's internal detail; the body never
+      // carries it — sanitized to the code alone.
+      const retryAfterMs = err instanceof WebsnapError ? err.detail?.retry_after_ms : undefined
+      const extraHeaders = Number.isFinite(retryAfterMs)
+        ? { 'Retry-After': String(Math.max(1, Math.ceil(retryAfterMs / 1000))) }
+        : {}
+      sendJson(res, e.status, { error: e.code, detail: null }, extraHeaders)
     }
   }
 
@@ -432,6 +437,15 @@ export function createPreviewPolicy(target, basePolicy) {
         throw new WebsnapError('blocked_address', 400, null)
       }
       if (parsed.origin !== target.origin || !parsed.pathname.startsWith(target.pathPrefix)) {
+        throw new WebsnapError('blocked_address', 400, null)
+      }
+      // Canonical path check (issue #15): WHATWG parsing does NOT decode
+      // %2f/%5c, so a pathname like "/prefix/..%2fescape" passes a literal
+      // startsWith while an origin server that decodes %2f would resolve it
+      // OUTSIDE the approved prefix. Encoded separators are refused outright;
+      // ordinary encoded characters in asset names (spaces, UTF-8) are fine —
+      // WHATWG parsing already normalizes dot segments, including %2e%2e.
+      if (/%2f|%5c/i.test(parsed.pathname)) {
         throw new WebsnapError('blocked_address', 400, null)
       }
       if (info?.method !== undefined && info.method !== 'GET' && info.method !== 'HEAD') {

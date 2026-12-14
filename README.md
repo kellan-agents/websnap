@@ -281,6 +281,16 @@ alias. Aliases must not point at capability-URL sites or anything private —
 the confinement policy protects *others* from the rendered page, it does not
 make a private target suitable for anonymous rendering.
 
+Two smaller properties, stated plainly: the `X-Preview-Cache: hit|miss`
+response header tells the caller whether the PNG came from the ≤15 s cache
+(it also means one anonymous caller can observe that someone requested the
+same alias+viewport+settle recently — accepted telemetry, not a secret), and
+cache hits are bounded by bandwidth only, so an unauthenticated flood of
+repeated GETs is a job for whatever fronts the service (CDN, platform
+router), not the rate limiter. Disconnects cancel a shared render only when
+the connection actually closes — a client that walks away without closing
+lets its bounded render finish, like any authenticated capture.
+
 ### Caveat: challenge pages (datacenter IPs)
 
 Websnap renders what its **deploy host's network position** sees. From a

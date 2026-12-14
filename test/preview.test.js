@@ -195,6 +195,20 @@ import http from 'node:http'
 import { createApp } from '../src/server.js'
 import { parsePreviewsConfig } from '../src/previews.js'
 
+// A raw client whose disconnect is deterministic: destroying the request
+// destroys the socket, so the server's res 'close' fires with the response
+// unfinished — unlike undici fetch+AbortController, which may leave the
+// connection open and merely discard the late response.
+function rawGet(url) {
+  const req = http.request(url, { method: 'GET' }, (res) => {
+    res.resume()
+    res.on('end', () => req.emit('done', res.statusCode))
+  })
+  req.on('error', () => {})
+  req.end()
+  return req
+}
+
 const liveServers = []
 // after() at module scope handles the harness servers.
 import { after } from 'node:test'
@@ -406,23 +420,20 @@ test('preview endpoints: client disconnect aborts a coalesced render once no wai
     previewsRaw: PREVIEWS_ONE,
     coreScreenshot: (req, opts) => {
       renderCalls++
-      // The first render stays pending until its signal is aborted; later
-      // renders behave normally so the recovery request can succeed.
+      // the first render stays pending until its signal is aborted; later
+      // renders behave normally so the recovery request can succeed
       if (renderCalls === 1) {
         return new Promise((_, reject) => {
           opts.signal.addEventListener('abort', () => reject(new WebsnapError('cancelled', 499, null)), { once: true })
         })
       }
-      return Buffer.from('fakepng')
+      return Promise.resolve(Buffer.from('fakepng'))
     },
   })
-  const ac = new AbortController()
-  const p = fetch(`${s.base}/preview/a.png`, { signal: ac.signal })
+  const p = rawGet(`${s.base}/preview/a.png`)
   // let the request reach the render
   await new Promise((r) => setTimeout(r, 50))
-  ac.abort()
-  await p.catch(() => {})
-  // the render's signal must have been aborted
+  p.destroy()
   await new Promise((r) => setTimeout(r, 50))
   assert.equal(s.seen.length, 1)
   assert.ok(s.seen[0][2].signal.aborted)
@@ -454,6 +465,122 @@ test('preview endpoints: errors are sanitized — no internal or target URLs in 
   await s2.stop()
 })
 
+test('preview policy refuses encoded path separators that could escape the prefix at the origin', async () => {
+  const policy = createPreviewPolicy(target, undefined)
+  // %2f / %5c are not decoded by WHATWG parsing, so a literal startsWith
+  // would pass them while an origin server that decodes %2f resolves the
+  // request OUTSIDE the approved prefix ("canonical path checks", issue #15).
+  for (const bad of [
+    'https://kellan-agents.github.io/reedbank/..%2fadmin',
+    'https://kellan-agents.github.io/reedbank/%2fadmin',
+    'https://kellan-agents.github.io/reedbank/%2Fadmin',
+    'https://kellan-agents.github.io/reedbank/x%5cy',
+    'https://kellan-agents.github.io/reedbank/%5C',
+  ]) {
+    await assert.rejects(
+      () => policy.assertUrl(bad),
+      (err) => err instanceof WebsnapError && err.code === 'blocked_address',
+      `expected refusal for ${bad}`
+    )
+  }
+  // ordinary encoded characters in asset names stay allowed
+  await policy.assertUrl('https://kellan-agents.github.io/reedbank/a%20b.png')
+  await policy.assertUrl('https://kellan-agents.github.io/reedbank/caf%C3%A9.js')
+})
+
+test('preview endpoints: sustained contention drains cleanly and the admission counter returns to zero', async () => {
+  // Regression for the semaphore double-increment wedge (panel finding F1):
+  // every waiter handoff must add exactly one to `running`, or the counter
+  // inflates until no request can ever take the fast path again and the
+  // endpoints hang forever. With admission at 2 running + 4 waiting, a burst
+  // of 12 gets bounded 503s — retried after the drain, everything must still
+  // render.
+  const gates = []
+  const s = await startPreviewServer({
+    previewsRaw: PREVIEWS_ONE,
+    limits: { maxConcurrent: 2, maxWaiting: 4, aliasMaxRenders: 100, globalMaxRenders: 100 },
+    // a slow-but-self-releasing render: enough wall time for real queueing,
+    // no manual gate bookkeeping
+    coreScreenshot: async () => {
+      await new Promise((r) => setTimeout(r, 25))
+      return Buffer.from('fakepng')
+    },
+  })
+  const paths = []
+  for (let i = 0; i < 12; i++) paths.push(`/preview/a.png?fresh=1&settle_ms=${100 + i}`)
+  const burst = await Promise.all(paths.map((p) => get(s.base, p)))
+  // bounded admission: at most 2 running + 4 waiting in flight; the overflow
+  // is refused, never dropped on the floor
+  for (const r of burst) assert.ok(r.status === 200 || r.status === 503, `unexpected ${r.status}`)
+  const retried = await Promise.all(burst.map((r, i) => {
+    if (r.status === 200) return r
+    return get(s.base, paths[i])
+  }))
+  for (const r of retried) assert.equal(r.status, 200)
+  assert.equal(s.seen.length, 12, 'every distinct key renders exactly once')
+  // the service is still live and admits new work — no wedge
+  const after = await get(s.base, '/preview/a.png?fresh=1&settle_ms=9000')
+  assert.equal(after.status, 200)
+  await s.stop()
+})
+
+test('preview endpoints: a queued request whose client disconnects never starts a render', async () => {
+  let releaseFirst
+  const s = await startPreviewServer({
+    previewsRaw: PREVIEWS_ONE,
+    limits: { maxConcurrent: 1, maxWaiting: 4, aliasMaxRenders: 100, globalMaxRenders: 100 },
+    coreScreenshot: (req, opts) => {
+      if (!releaseFirst) {
+        return new Promise((resolve) => { releaseFirst = () => resolve(Buffer.from('fakepng')) })
+      }
+      return Buffer.from('fakepng')
+    },
+  })
+  const first = get(s.base, '/preview/a.png?fresh=1&settle_ms=100')
+  await new Promise((r) => setTimeout(r, 50))
+  // a second request queues behind the held slot, then its client vanishes
+  const queuedReq = rawGet(`${s.base}/preview/a.png?fresh=1&settle_ms=200`)
+  await new Promise((r) => setTimeout(r, 50))
+  queuedReq.destroy()
+  await new Promise((r) => setTimeout(r, 50))
+  releaseFirst()
+  const done = await first
+  assert.equal(done.status, 200)
+  await new Promise((r) => setTimeout(r, 50))
+  // the disconnected queued request must not have burned a render
+  assert.equal(s.seen.length, 1)
+  const next = await get(s.base, '/preview/a.png?fresh=1&settle_ms=300')
+  assert.equal(next.status, 200)
+  assert.equal(s.seen.length, 2)
+  await s.stop()
+})
+
+test('preview endpoints: an admission 503 does not burn rate-limit tokens', async () => {
+  let releaseFirst
+  const s = await startPreviewServer({
+    previewsRaw: PREVIEWS_ONE,
+    limits: { maxConcurrent: 1, maxWaiting: 0, aliasMaxRenders: 3, globalMaxRenders: 100 },
+    coreScreenshot: (req, opts) => {
+      if (!releaseFirst) {
+        return new Promise((resolve) => { releaseFirst = () => resolve(Buffer.from('fakepng')) })
+      }
+      return Buffer.from('fakepng')
+    },
+  })
+  const first = get(s.base, '/preview/a.png?fresh=1&settle_ms=100')
+  await new Promise((r) => setTimeout(r, 50))
+  const refused = await get(s.base, '/preview/a.png?fresh=1&settle_ms=200')
+  assert.equal(refused.status, 503)
+  releaseFirst()
+  assert.equal((await first).status, 200)
+  // three renders allowed per window; one already ran, the 503 must not
+  // have counted, so two more fit — the second one proves the token math.
+  const second = await get(s.base, '/preview/a.png?fresh=1&settle_ms=300')
+  const third = await get(s.base, '/preview/a.png?fresh=1&settle_ms=400')
+  assert.equal(second.status, 200)
+  assert.equal(third.status, 200)
+  await s.stop()
+})
 test('preview endpoints: diagnostics JSON reports status and console, capped, without URLs or image bytes', async () => {
   const s = await startPreviewServer({
     previewsRaw: PREVIEWS_ONE,
