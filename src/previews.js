@@ -48,9 +48,12 @@ export function parsePreviewsConfig(raw) {
       refuse(`target for alias ${JSON.stringify(alias)} must be a JSON object.`)
     }
     for (const key of Object.keys(target)) {
-      if (key !== 'url' && key !== 'timeout_ms' && key !== 'settle_ms') {
+      if (key !== 'url' && key !== 'timeout_ms' && key !== 'settle_ms' && key !== 'origin_wide') {
         refuse(`unknown key ${JSON.stringify(key)} in target for alias ${JSON.stringify(alias)}.`)
       }
+    }
+    if (target.origin_wide !== undefined && typeof target.origin_wide !== 'boolean') {
+      refuse(`origin_wide for alias ${JSON.stringify(alias)} must be a boolean.`)
     }
     if (typeof target.url !== 'string') {
       refuse(`target url for alias ${JSON.stringify(alias)} must be a string.`)
@@ -76,6 +79,20 @@ export function parsePreviewsConfig(raw) {
     // trailing slash; everything else must name its site prefix.
     if (!target.url.endsWith('/')) {
       refuse(`target url for alias ${JSON.stringify(alias)} must end with "/" so the approved path prefix is unambiguous.`)
+    }
+    // Canonical path check (panel round 3, DeepSeek finding 3): a raw
+    // target like "/tenant/../" URL-normalizes to "/", silently widening
+    // the approved prefix to the whole origin. The configured string must be
+    // its own canonical form.
+    const rawPath = target.url.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]+/, '')
+    if (url.pathname !== rawPath) {
+      refuse(`target url for alias ${JSON.stringify(alias)} must be canonical: dot segments and encoded segments that URL parsing normalizes away would silently widen the approved path prefix.`)
+    }
+    if (url.pathname === '/' && target.origin_wide !== true) {
+      refuse(`target url for alias ${JSON.stringify(alias)} approves the ENTIRE origin: on a shared origin that is exactly the "origin is not a tenant boundary" trap. Set "origin_wide": true to accept this explicitly (only for a dedicated public origin).`)
+    }
+    if (url.pathname !== '/' && target.origin_wide !== undefined) {
+      refuse(`origin_wide for alias ${JSON.stringify(alias)} is only valid for a whole-origin target (url path "/").`)
     }
     const timeoutMs = target.timeout_ms === undefined ? 30000 : target.timeout_ms
     if (!Number.isInteger(timeoutMs) || timeoutMs < 5000 || timeoutMs > 60000) {
@@ -180,8 +197,10 @@ const PAGE_ERROR_CAPTURE_MAX = 50
 
 // Every http(s)/wss URL in console text or page errors is replaced with
 // [url]: pageerror strings routinely carry the page's script URLs, and a
-// public page may log anything — diagnostics must not republish it raw.
-const DIAGNOSTIC_URL_RE = /\b(?:https?|wss?):\/\/[^\s'"`<>]+/g
+// public page may log anything — diagnostics must not republish it raw to
+// an anonymous caller. Case-insensitive, and covering protocol-relative
+// //host/path spellings (panel round 3, DeepSeek finding 5).
+const DIAGNOSTIC_URL_RE = /\b(?:https?|wss?):\/\/[^\s'"`<>]+|(?:(?<=\s)|^)\/\/[^\s'"`<>]+/gi
 
 const PREVIEW_PATH_RE = /^\/preview\/([a-z0-9][a-z0-9-]{0,31})\.(png|json)$/
 
@@ -338,7 +357,15 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
       }
     })()
     // Settled renders leave the in-flight table even if every waiter vanished.
-    entry.promise.catch(() => {}).then(() => inFlight.delete(key))
+    entry.promise.catch(() => {}).then(() => {
+      // Settled renders leave the in-flight table even if every waiter
+      // vanished. Identity-checked: by settle time a newer entry may already
+      // hold this key, and evicting it would break coalescing for it (panel
+      // round 3, DeepSeek F4).
+      if (inFlight.get(key) === entry) {
+        inFlight.delete(key)
+      }
+    })
     return entry
   }
 
@@ -351,8 +378,11 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
         // The aborted entry can never produce a result for a future
         // attacher: drop it from the in-flight table so a live request for
         // the same key starts a fresh render instead of hanging on a doomed
-        // one (panel round 2, Ergo F4).
-        inFlight.delete(entry.key)
+        // one (panel round 2, Ergo F4). Identity-checked: a newer entry may
+        // already hold this key (panel round 3, DeepSeek F4).
+        if (inFlight.get(entry.key) === entry) {
+          inFlight.delete(entry.key)
+        }
       }
     })
   }
@@ -368,7 +398,7 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
       viewport: { name: opts.viewport, ...dimensionsOf(opts.viewport) },
       settle_ms: opts.settle_ms,
       http_status: envelope.http_status ?? null,
-      status_text: envelope.status_text ?? null,
+      status_text: envelope.status_text != null ? sanitizeDiagnosticEntry(envelope.status_text) : null,
       console: (envelope.console ?? []).slice(0, CONSOLE_MAX_ENTRIES).map((m) => ({
         type: m.type,
         text: sanitizeDiagnosticEntry(m.text),

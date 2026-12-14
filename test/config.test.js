@@ -187,6 +187,57 @@ test('WEBSNAP_PREVIEWS refuses unknown target keys', () => {
   )
 })
 
+test('WEBSNAP_PREVIEWS refuses target URLs whose dot segments normalize away', () => {
+  // The raw string must be canonical: new URL() normalizes '/tenant/../'
+  // and '/a/%2e%2e/' to '/', which would silently widen the approved prefix
+  // to the whole origin (panel round 3, DeepSeek finding 3).
+  for (const bad of [
+    'https://example.com/tenant/../',
+    'https://example.com/a/%2e%2e/',
+    'https://example.com/a/b/../../',
+  ]) {
+    const raw = JSON.stringify({ a: { url: bad } })
+    assert.throws(
+      () => loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_CONCURRENCY: '2', WEBSNAP_PREVIEWS: raw }),
+      (err) => /WEBSNAP_PREVIEWS/.test(err.message) && /canonical/i.test(err.message),
+      `expected refusal for url ${JSON.stringify(bad)}`
+    )
+  }
+})
+
+test('whole-origin targets require an explicit origin_wide: true', () => {
+  // A root prefix approves the ENTIRE origin — on a shared origin that is
+  // exactly the 'origin is not a tenant boundary' trap, so it must be an
+  // explicit operator decision, and the flag is meaningless (refused) for
+  // scoped targets.
+  assert.throws(
+    () => loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_CONCURRENCY: '2', WEBSNAP_PREVIEWS: '{"a":{"url":"https://example.com/"}}' }),
+    (err) => /origin_wide/.test(err.message)
+  )
+  const cfg = loadConfig({
+    WEBSNAP_TOKEN: 't',
+    WEBSNAP_CONCURRENCY: '2',
+    WEBSNAP_PREVIEWS: '{"a":{"url":"https://example.com/","origin_wide":true}}',
+  })
+  assert.equal(cfg.previews.get('a').pathPrefix, '/')
+  assert.throws(
+    () => loadConfig({
+      WEBSNAP_TOKEN: 't',
+      WEBSNAP_CONCURRENCY: '2',
+      WEBSNAP_PREVIEWS: '{"a":{"url":"https://example.com/x/","origin_wide":true}}',
+    }),
+    (err) => /origin_wide/.test(err.message)
+  )
+  assert.throws(
+    () => loadConfig({
+      WEBSNAP_TOKEN: 't',
+      WEBSNAP_CONCURRENCY: '2',
+      WEBSNAP_PREVIEWS: '{"a":{"url":"https://example.com/x/","origin_wide":"yes"}}',
+    }),
+    (err) => /origin_wide/.test(err.message)
+  )
+})
+
 test('previews refuse to activate when WEBSNAP_CONCURRENCY is below 2', () => {
   const previews = '{"a":{"url":"https://example.com/x/"}}'
   assert.throws(

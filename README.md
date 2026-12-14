@@ -233,6 +233,7 @@ capability that can make ordinary HTTPS GETs but cannot send headers or POST
 bodies (chat agents, documentation checkers):
 
 ```bash
+export WEBSNAP_CONCURRENCY=4   # previews require >= 2
 export WEBSNAP_PREVIEWS='{"example":{"url":"https://example.com/preview/"}}'
 ```
 
@@ -253,13 +254,18 @@ curl -sS "$WEBSNAP_URL/preview/example.json"          # sanitized diagnostics
 - **`GET /preview/<alias>.json`** → diagnostics for the same render:
   `{ok, alias, viewport, settle_ms, http_status, status_text, console,
   page_errors, elapsed_ms, rendered_at}` — navigation status and
-  console/page errors, capped and truncated. Never rendered again from
-cache.
+  console/page errors, capped and truncated with every URL redacted.
+  Never rendered again from cache. **Read the operator note below before
+  pointing this at anything but a deliberately-public page.**
 - `HEAD` (and every other method) answers `405` without starting Chromium.
 
-**Targets are operator config, not caller input.** Each alias is frozen at
-startup to one `https://` URL with no credentials, query, or fragment, whose
-path must end in `/`. Every render runs the normal screenshot pipeline with
+**Targets are operator config, not caller input.** Each alias is frozen at startup to one `https://` URL with no credentials,
+query, or fragment, whose path must end in `/` and be canonical (dot
+segments that URL parsing would normalize away are refused — they would
+silently widen the approved prefix). A whole-origin target (path exactly
+`/`) requires `"origin_wide": true` — an explicit acceptance that the
+entire origin is deliberately public, which is only safe on a dedicated
+origin, never on a shared host. Every render runs the normal screenshot pipeline with
 a policy stricter than the default: every request the page makes —
 navigation, redirect hops, subresources — must stay inside the target's
 exact origin and under its approved path prefix, with `GET`/`HEAD` as the
@@ -273,16 +279,17 @@ per minute globally → `429` with `Retry-After`), concurrent identical
 requests coalesce into one render, successful PNGs are cached ≤15 s, and a
 small admission cap (2 running + 4 waiting previews → `503`) keeps a flood
 of anonymous GETs — crawlers and prefetchers included — from starving the
-authenticated queue. Previews require `WEBSNAP_CONCURRENCY` ≥ 2: at two or
-more render slots, anonymous renders occupy at most two of them, so
-authenticated captures always have slots — the honest residual is that an
-authenticated capture can still queue behind up to two preview renders
-(each bounded by the alias timeout), a delay measured in seconds on a
-healthy target. When the last caller of a coalesced render disconnects,
-the render is cancelled like any other job. Diagnostics captures are capped
-at collection (200 console entries / 50 page errors), and every URL in a
-diagnostic entry is replaced with `[url]` before it is returned — the page's
-own console output is never republished raw to an anonymous caller.
+authenticated queue. Previews require `WEBSNAP_CONCURRENCY` ≥ 2, and their
+admission cap derives from it: at most `min(2, concurrency−1)` preview
+renders run at once, so **at least one render slot always stays free for
+authenticated captures**. The honest residual: an authenticated capture can
+still *queue* behind up to that many preview renders — a delay bounded by
+the alias timeout, seconds on a healthy target. When the last caller of a
+coalesced render disconnects, the render is cancelled like any other job.
+Diagnostics captures are capped at collection (200 console entries / 50
+page errors), and every URL in a diagnostic entry — including
+protocol-relative and mixed-case spellings, and the status text — is
+replaced with `[url]` before it is returned.
 
 Only register aliases whose content is intentionally public: anyone who can
 reach the service can render (and read the diagnostics of) every configured
@@ -292,6 +299,15 @@ unknown one; the startup log prints them to the operator's stdout). Aliases
 must not point at capability-URL sites or anything private —
 the confinement policy protects *others* from the rendered page, it does not
 make a private target suitable for anonymous rendering.
+
+**Operator note — the diagnostics endpoint republishes the target page's own
+console output** (URLs redacted, entries capped). That is the point — a
+browserless agent diagnosing *your* public page — but it means a compromised
+target page could use diagnostics to publish anything it logs. Note the
+honest equivalence: a compromised page can equally draw anything into the
+pixels of its own screenshot, so hardening diagnostics beyond URL redaction
+buys no real boundary — the guard is the same one the issue names: only
+register deliberately-public targets.
 
 Two smaller properties, stated plainly: the `X-Preview-Cache: hit|miss`
 response header tells the caller whether the PNG came from the ≤15 s cache

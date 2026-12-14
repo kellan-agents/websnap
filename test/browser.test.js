@@ -924,6 +924,7 @@ async function startPreviewApp(fixtures, previewsRaw) {
     port: 0,
     token: 'secret',
     allowPrivateAddresses: false,
+    concurrency: 4,
     previews,
   }
   const server = http.createServer(

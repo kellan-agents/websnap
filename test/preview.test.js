@@ -221,7 +221,7 @@ after(async () => {
 
 const STUB_BASE_POLICY = { assertUrl: async () => {} }
 
-async function startPreviewServer({ previewsRaw, limits, coreScreenshot, coreDelay } = {}) {
+async function startPreviewServer({ previewsRaw, limits, coreScreenshot, coreDelay, concurrency = 4 } = {}) {
   const seen = []
   const core = {
     health: () => ({ ok: true, chromium: '117.0.fake' }),
@@ -244,7 +244,7 @@ async function startPreviewServer({ previewsRaw, limits, coreScreenshot, coreDel
     },
   }
   const previews = previewsRaw === null ? null : parsePreviewsConfig(previewsRaw)
-  const config = { port: 0, token: 'secret', allowPrivateAddresses: false, previews }
+  const config = { port: 0, token: 'secret', allowPrivateAddresses: false, concurrency, previews }
   const server = http.createServer(createApp({ config, core, previewBasePolicy: STUB_BASE_POLICY, previewLimits: limits }))
   // limits are injected by re-creating the service when needed; the app
   // factory accepts them for tests.
@@ -642,6 +642,104 @@ test('preview endpoints: a live request for a key whose queued render was aborte
   assert.equal(liveResult.status, 200, 'the live client gets its own render')
   await s.stop()
 })
+test('preview endpoints: at the minimum concurrency, previews leave a slot for authenticated traffic', async () => {
+  // Panel round 3 (DeepSeek F1): with WEBSNAP_CONCURRENCY=2 (the minimum the
+  // config gate allows), previews must not be able to occupy BOTH render
+  // slots — the admission cap derives as concurrency-1.
+  const gates = []
+  const s = await startPreviewServer({
+    previewsRaw: PREVIEWS_ONE,
+    concurrency: 2,
+    coreScreenshot: () => new Promise((resolve) => gates.push(() => resolve(Buffer.from('fakepng')))),
+  })
+  const p1 = get(s.base, '/preview/a.png?fresh=1&settle_ms=100')
+  const p2 = get(s.base, '/preview/a.png?fresh=1&settle_ms=200')
+  await new Promise((r) => setTimeout(r, 100))
+  assert.equal(s.seen.length, 1, 'only one preview render runs at concurrency 2 — one slot stays free')
+  gates[0]()
+  assert.equal((await p1).status, 200)
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(s.seen.length, 2, 'the queued preview renders after the first completes')
+  gates[1]()
+  assert.equal((await p2).status, 200)
+  await s.stop()
+})
+
+test('preview endpoints: a settled stale entry cannot evict a newer in-flight entry for the same key', async () => {
+  // Panel round 3 (DeepSeek F4): E1's abort removes it from the in-flight
+  // table; a live request creates E2 for the same key. When E1 later
+  // settles, its cleanup must not delete E2 — a third request must still
+  // coalesce onto E2 rather than start a duplicate render.
+  const gates = []
+  const s = await startPreviewServer({
+    previewsRaw: PREVIEWS_ONE,
+    limits: { maxConcurrent: 2, maxWaiting: 4, aliasMaxRenders: 100, globalMaxRenders: 100 },
+    coreScreenshot: () => new Promise((resolve) => gates.push(() => resolve(Buffer.from('fakepng')))),
+  })
+  const fill1 = get(s.base, '/preview/a.png?fresh=1&settle_ms=900')
+  const fill2 = get(s.base, '/preview/a.png?fresh=1&settle_ms=901')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(s.seen.length, 2, 'both slots are held')
+  const doomed = rawGet(`${s.base}/preview/a.png?fresh=1&settle_ms=200`)
+  await new Promise((r) => setTimeout(r, 50))
+  doomed.destroy()
+  await new Promise((r) => setTimeout(r, 50))
+  const live = get(s.base, '/preview/a.png?fresh=1&settle_ms=200')
+  await new Promise((r) => setTimeout(r, 50))
+  gates[0]() // fill1 completes; the doomed entry wakes, sees its aborted
+  // signal, settles, and its cleanup runs HERE — between E2's registration
+  // and E2's render.
+  await new Promise((r) => setTimeout(r, 100))
+  const third = get(s.base, '/preview/a.png?fresh=1&settle_ms=200')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(s.seen.length, 3, 'the third request coalesced onto the live E2, not a duplicate')
+  for (const g of gates.splice(0)) g()
+  assert.equal((await fill2).status, 200)
+  assert.equal((await live).status, 200)
+  assert.equal((await third).status, 200)
+  await s.stop()
+})
+
+test('preview endpoints: diagnostics sanitize status_text and scheme-relative or mixed-case URLs', async () => {
+  const s = await startPreviewServer({
+    previewsRaw: PREVIEWS_ONE,
+    coreScreenshot: (req) => ({
+      image: '',
+      console: [
+        { type: 'log', text: 'mixed case HTTPS://A.EXAMPLE/x/y here' },
+        { type: 'log', text: 'protocol relative //a.example/z/path here' },
+      ],
+      page_errors: [],
+      final_url: 'https://a.example/x/',
+      http_status: 200,
+      status_text: 'OK — from https://a.example/x/',
+      elapsed_ms: 1,
+    }),
+  })
+  const r = await get(s.base, '/preview/a.json')
+  assert.equal(r.status, 200)
+  const body = r.text
+  assert.ok(!body.includes('a.example'), 'no raw or case-variant URLs in diagnostics')
+  assert.ok(body.includes('[url]'))
+  await s.stop()
+})
+
+test('createApp refuses a preview-enabled app that loadConfig would refuse (defence in depth)', () => {
+  const previews = parsePreviewsConfig(PREVIEWS_ONE)
+  const core = { health: () => ({ ok: true, chromium: 'fake' }), screenshot: async () => Buffer.alloc(0) }
+  assert.throws(
+    () => createApp({ config: { port: 0, token: 'secret', allowPrivateAddresses: false, concurrency: 1, previews }, core }),
+    (err) => /WEBSNAP_CONCURRENCY/.test(err.message)
+  )
+  assert.throws(
+    () => createApp({ config: { port: 0, token: 'secret', allowPrivateAddresses: true, concurrency: 4, previews }, core }),
+    (err) => /ALLOW_PRIVATE_ADDRESSES/.test(err.message)
+  )
+  // and the production shape still constructs
+  const app = createApp({ config: { port: 0, token: 'secret', allowPrivateAddresses: false, concurrency: 4, previews }, core })
+  assert.equal(typeof app, 'function')
+})
+
 test('preview endpoints: diagnostics JSON reports status and console, capped, without URLs or image bytes', async () => {
   const s = await startPreviewServer({
     previewsRaw: PREVIEWS_ONE,
