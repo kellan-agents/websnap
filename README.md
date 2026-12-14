@@ -36,6 +36,7 @@ where a Chromium is installed.
 | `WEBSNAP_TOKEN` | — | **Required.** Bearer token clients must present; the service refuses to start without it, so it never runs open. Generate one with `openssl rand -hex 32` and distribute it via an env file or secret store — never paste tokens into command lines, transcripts, or logs. |
 | `ALLOW_PRIVATE_ADDRESSES` | unset (`false`) | Set to `true` to allow private/LAN/link-local targets (e.g. internal dev servers). Loopback is never allowed, regardless of this flag. |
 | `WEBSNAP_CONCURRENCY` | `1` | How many pages render at once, as an integer 1–16 (recommended 2–4). The service refuses to start on any other value. See [Concurrency](#concurrency). |
+| `WEBSNAP_PREVIEWS` | unset (disabled) | Optional alias map for the anonymous GET preview endpoints, as JSON — see [Anonymous GET previews](#anonymous-get-previews-opt-in). Invalid configuration refuses to start, and the variable is refused outright when `ALLOW_PRIVATE_ADDRESSES=true`. |
 
 Start: `WEBSNAP_TOKEN=<token> node src/main.js`
 
@@ -223,6 +224,63 @@ The device preset list (name, viewport, DPR, mobile, touch, user agent):
 curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" "$WEBSNAP_URL/devices"
 ```
 
+### Anonymous GET previews (opt-in)
+
+**Disabled by default.** Set `WEBSNAP_PREVIEWS` to a JSON object mapping
+aliases to deliberately-public targets, and websnap serves fresh rendered
+screenshots of exactly those targets to anonymous callers — for vision
+capability that can make ordinary HTTPS GETs but cannot send headers or POST
+bodies (chat agents, documentation checkers):
+
+```bash
+export WEBSNAP_PREVIEWS='{"example":{"url":"https://example.com/preview/"}}'
+```
+
+```bash
+curl -sS "$WEBSNAP_URL/preview/example.png" -o shot.png
+curl -sS "$WEBSNAP_URL/preview/example.png?viewport=desktop&settle_ms=2500" -o shot.png
+curl -sS "$WEBSNAP_URL/preview/example.json"          # sanitized diagnostics
+```
+
+- **`GET /preview/<alias>.png`** → PNG bytes at a fixed preset:
+  `viewport=phone` (390×844, DPR 1, mobile+touch, default) or
+  `viewport=desktop` (1280×800). `settle_ms` (0–10000, default from the
+  alias config, default 1000) waits after load before the capture.
+  `fresh=1` skips the short server-side cache for a genuinely fresh render.
+  Unknown or repeated query keys are refused — there is no open-ended
+  parameter space.
+- **`GET /preview/<alias>.json`** → diagnostics for the same render:
+  `{ok, alias, viewport, settle_ms, http_status, status_text, console,
+  page_errors, elapsed_ms, rendered_at}` — navigation status and
+  console/page errors, capped and truncated. Never rendered again from
+cache.
+- `HEAD` (and every other method) answers `405` without starting Chromium.
+
+**Targets are operator config, not caller input.** Each alias is frozen at
+startup to one `https://` URL with no credentials, query, or fragment, whose
+path must end in `/`. Every render runs the normal screenshot pipeline with
+a policy stricter than the default: every request the page makes —
+navigation, redirect hops, subresources — must stay inside the target's
+exact origin and under its approved path prefix, with `GET`/`HEAD` as the
+only methods; WebSocket handshakes are refused outright. Cross-origin
+subresources and redirects out of the prefix never leave the process.
+
+**Anonymous ≠ unbounded.** Each response carries `Cache-Control: no-store`,
+`Referrer-Policy: no-referrer`, `nosniff`, and `noindex`; errors are generic
+codes with no URLs echoed. Renders are rate-limited (6/alias/minute, 18
+per minute globally → `429` with `Retry-After`), concurrent identical
+requests coalesce into one render, successful PNGs are cached ≤15 s, and a
+small admission cap (2 running + 4 waiting previews → `503`) keeps a flood
+of anonymous GETs — crawlers and prefetchers included — from starving the
+authenticated queue. When the last caller of a coalesced render disconnects,
+the render is cancelled like any other job.
+
+Only register aliases whose content is intentionally public: anyone who can
+reach the service can render (and read the diagnostics of) every configured
+alias. Aliases must not point at capability-URL sites or anything private —
+the confinement policy protects *others* from the rendered page, it does not
+make a private target suitable for anonymous rendering.
+
 ### Caveat: challenge pages (datacenter IPs)
 
 Websnap renders what its **deploy host's network position** sees. From a
@@ -363,6 +421,15 @@ for something the placement already says is not there:
   monitor, and it only sees loopback and wildcard listeners, not other
   interfaces. The Dockerfile pins the base image by digest and runs as a
   non-root user.
+- **Anonymous preview endpoints (opt-in) inherit all of this and tighten it** —
+  see [Anonymous GET previews](#anonymous-get-previews-opt-in). They are
+  disabled unless `WEBSNAP_PREVIEWS` is set, refuse to activate alongside
+  `ALLOW_PRIVATE_ADDRESSES=true`, and render only operator-configured
+  https targets under a per-target origin-and-path confinement that also
+  applies to every redirect hop and subresource, with the address policy
+  composed underneath. The same residuals (DNS-rebinding window, transient
+  fetch memory, Worker-context WebSocket coverage) apply to preview renders
+  as they do to authenticated ones.
 - **What this is not:** a hard network isolation guarantee. A DNS answer can
   still change between the proxy's policy check and its own fetch (both go
   through the host resolver, so the window is in-process and tiny, but not
