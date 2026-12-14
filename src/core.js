@@ -11,6 +11,10 @@ let probePromise = null
 // way a browser treats it.
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
+// Per-entry clip applied ONLY when a capture cap is in effect (preview jobs):
+// bounds the size of a single hostile console message, not just the count.
+const CAPTURE_ENTRY_MAX_CHARS = 2000
+
 // route.fetch buffers the whole response body in Node before it is
 // fulfilled — a huge subresource would balloon RSS (round-2 review R2-1).
 // Oversized responses (by content-length) are dropped instead; the page
@@ -27,10 +31,16 @@ export function probeChromium() {
   if (probePromise === null) {
     probePromise = (async () => {
       try {
-        const browser = await playwrightChromium.launch({
-          chromiumSandbox: true,
-          args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
-        })
+      const browser = await playwrightChromium.launch({
+        chromiumSandbox: true,
+        args: [
+          '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+          // WebTransport rides QUIC and neither context.route nor
+          // routeWebSocket intercepts it; disabling QUIC breaks its
+          // handshakes (panel round 2, Ergo F5).
+          '--disable-quic',
+        ],
+      })
         const version = browser.version()
         await browser.close()
         return version
@@ -77,7 +87,13 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
           // without this flag a rendered page can STUN-probe internal UDP
           // services (round-2 review R2-2). The policy disables all UDP that
           // does not go through a proxy — and there is no UDP proxy here.
-          args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+          // QUIC is disabled for the same class of reason: WebTransport
+          // bypasses route/routeWebSocket entirely, and no page we render
+          // legitimately needs HTTP/3.
+          args: [
+            '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+            '--disable-quic',
+          ],
         })
         .then(async (b) => {
           if (stopped) {
@@ -453,8 +469,27 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
       if (plan.captureConsole) {
         logs = []
         pageErrors = []
-        page.on('console', (m) => logs.push({ type: m.type(), text: m.text() }))
-        page.on('pageerror', (e) => pageErrors.push(String(e)))
+        // Capture caps (plan-level, set by the anonymous preview jobs so a
+        // hostile or compromised target cannot balloon Node heap with an
+        // unbounded console/page-error stream — panel round 2, Ergo F2).
+        // Authenticated jobs set no caps and capture exactly as before.
+        const consoleCap = plan.consoleCap
+        const errorCap = plan.pageErrorCap
+        const capped = (list, cap) => cap !== null && list.length >= cap
+        const clipCapture = (text, cap) => {
+          const s = String(text)
+          return cap !== null && s.length > CAPTURE_ENTRY_MAX_CHARS
+            ? s.slice(0, CAPTURE_ENTRY_MAX_CHARS)
+            : s
+        }
+        page.on('console', (m) => {
+          if (capped(logs, consoleCap)) return
+          logs.push({ type: m.type(), text: clipCapture(m.text(), consoleCap) })
+        })
+        page.on('pageerror', (e) => {
+          if (capped(pageErrors, errorCap)) return
+          pageErrors.push(clipCapture(e, errorCap))
+        })
       }
       const response = await gotoOr502(page, req, plan.gotoOptions, guards)
       await assertLandingUrl(page, guards, jobPolicy)

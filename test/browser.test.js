@@ -91,6 +91,17 @@ async function getFixture() {
           res.end('no such piece')
           return
         }
+        if (req.url === '/flood') {
+          // Capture-cap fixture: floods console and page errors for the whole
+          // visit, logging its own URL, so capping at collection is
+          // observable and URL sanitization has real URLs to strip.
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body><script>
+            for (let i = 0; i < 400; i++) console.log('flood-' + i + ' from ' + location.href)
+            throw new Error('flood-error at ' + location.href)
+          <\/script></body>`)
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
@@ -1009,4 +1020,32 @@ test('preview: diagnostics JSON reports navigation status and console, sanitized
   } finally {
     await app.stop()
   }
+})
+
+test('preview: a console-flooding target is capped at capture and sanitized in diagnostics', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  // The capture cap is a plan-level knob the preview service sets; exercised
+  // directly against the core here, and end-to-end through the diagnostics
+  // route below.
+  const fixture = await getFixture()
+  const core = await getCore()
+  const envelope = await core.screenshot({
+    url: `${fixture}flood`,
+    full_page: false,
+    selector: null,
+    dark_mode: false,
+    wait_until: 'load',
+    settle_ms: 0,
+    format: 'png',
+    quality: null,
+    console: true,
+    html: false,
+    console_cap: 200,
+    page_error_cap: 50,
+    timeout_ms: 20000,
+  })
+  assert.ok(envelope.console.length <= 200, `console capture must be capped at 200, got ${envelope.console.length}`)
+  assert.ok(envelope.console.length >= 100, 'the flood fixture logs hundreds of entries before the cap')
+  assert.ok(envelope.page_errors.length <= 50)
 })

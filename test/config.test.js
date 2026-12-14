@@ -83,6 +83,7 @@ test('WEBSNAP_PREVIEWS absent leaves previews disabled', () => {
 test('WEBSNAP_PREVIEWS parses a valid alias map with defaults', () => {
   const cfg = loadConfig({
     WEBSNAP_TOKEN: 't',
+    WEBSNAP_CONCURRENCY: '2',
     WEBSNAP_PREVIEWS: '{"reedbank":{"url":"https://kellan-agents.github.io/reedbank/"}}',
   })
   assert.equal(cfg.previews.size, 1)
@@ -98,6 +99,7 @@ test('WEBSNAP_PREVIEWS parses a valid alias map with defaults', () => {
 test('WEBSNAP_PREVIEWS accepts explicit timeout_ms and settle_ms within bounds', () => {
   const cfg = loadConfig({
     WEBSNAP_TOKEN: 't',
+    WEBSNAP_CONCURRENCY: '2',
     WEBSNAP_PREVIEWS:
       '{"a":{"url":"https://example.com/x/","timeout_ms":45000,"settle_ms":2500}}',
   })
@@ -109,6 +111,7 @@ test('WEBSNAP_PREVIEWS accepts explicit timeout_ms and settle_ms within bounds',
 test('WEBSNAP_PREVIEWS parses multiple aliases', () => {
   const cfg = loadConfig({
     WEBSNAP_TOKEN: 't',
+    WEBSNAP_CONCURRENCY: '2',
     WEBSNAP_PREVIEWS:
       '{"reedbank":{"url":"https://example.com/r/"},"other":{"url":"https://example.com/o/"}}',
   })
@@ -184,6 +187,21 @@ test('WEBSNAP_PREVIEWS refuses unknown target keys', () => {
   )
 })
 
+test('previews refuse to activate when WEBSNAP_CONCURRENCY is below 2', () => {
+  const previews = '{"a":{"url":"https://example.com/x/"}}'
+  assert.throws(
+    () => loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_CONCURRENCY: '1', WEBSNAP_PREVIEWS: previews }),
+    (err) => /WEBSNAP_CONCURRENCY/.test(err.message) && /preview/i.test(err.message)
+  )
+  // absent concurrency defaults to 1 — also refused
+  assert.throws(
+    () => loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_PREVIEWS: previews }),
+    (err) => /WEBSNAP_CONCURRENCY/.test(err.message)
+  )
+  // the gate is about the combination: concurrency 2 or more is fine
+  const cfg = loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_CONCURRENCY: '4', WEBSNAP_PREVIEWS: previews })
+  assert.equal(cfg.previews.size, 1)
+})
 test('previews refuse to activate when ALLOW_PRIVATE_ADDRESSES is true', () => {
   assert.throws(
     () => loadConfig({
@@ -195,5 +213,5 @@ test('previews refuse to activate when ALLOW_PRIVATE_ADDRESSES is true', () => {
   )
   // The refusal is about the combination: either alone is fine.
   assert.notEqual(loadConfig({ WEBSNAP_TOKEN: 't', ALLOW_PRIVATE_ADDRESSES: 'true' }).previews, undefined)
-  assert.notEqual(loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_PREVIEWS: '{"a":{"url":"https://example.com/x/"}}' }).previews, null)
+  assert.notEqual(loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_CONCURRENCY: '2', WEBSNAP_PREVIEWS: '{"a":{"url":"https://example.com/x/"}}' }).previews, null)
 })

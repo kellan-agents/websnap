@@ -36,7 +36,7 @@ where a Chromium is installed.
 | `WEBSNAP_TOKEN` | — | **Required.** Bearer token clients must present; the service refuses to start without it, so it never runs open. Generate one with `openssl rand -hex 32` and distribute it via an env file or secret store — never paste tokens into command lines, transcripts, or logs. |
 | `ALLOW_PRIVATE_ADDRESSES` | unset (`false`) | Set to `true` to allow private/LAN/link-local targets (e.g. internal dev servers). Loopback is never allowed, regardless of this flag. |
 | `WEBSNAP_CONCURRENCY` | `1` | How many pages render at once, as an integer 1–16 (recommended 2–4). The service refuses to start on any other value. See [Concurrency](#concurrency). |
-| `WEBSNAP_PREVIEWS` | unset (disabled) | Optional alias map for the anonymous GET preview endpoints, as JSON — see [Anonymous GET previews](#anonymous-get-previews-opt-in). Invalid configuration refuses to start, and the variable is refused outright when `ALLOW_PRIVATE_ADDRESSES=true`. |
+| `WEBSNAP_PREVIEWS` | unset (disabled) | Optional alias map for the anonymous GET preview endpoints, as JSON — see [Anonymous GET previews](#anonymous-get-previews-opt-in). Invalid configuration refuses to start, and the variable is refused outright when `ALLOW_PRIVATE_ADDRESSES=true` or when `WEBSNAP_CONCURRENCY` is below 2 (a single anonymous render would otherwise be able to hold the only render slot). |
 
 Start: `WEBSNAP_TOKEN=<token> node src/main.js`
 
@@ -273,8 +273,16 @@ per minute globally → `429` with `Retry-After`), concurrent identical
 requests coalesce into one render, successful PNGs are cached ≤15 s, and a
 small admission cap (2 running + 4 waiting previews → `503`) keeps a flood
 of anonymous GETs — crawlers and prefetchers included — from starving the
-authenticated queue. When the last caller of a coalesced render disconnects,
-the render is cancelled like any other job.
+authenticated queue. Previews require `WEBSNAP_CONCURRENCY` ≥ 2: at two or
+more render slots, anonymous renders occupy at most two of them, so
+authenticated captures always have slots — the honest residual is that an
+authenticated capture can still queue behind up to two preview renders
+(each bounded by the alias timeout), a delay measured in seconds on a
+healthy target. When the last caller of a coalesced render disconnects,
+the render is cancelled like any other job. Diagnostics captures are capped
+at collection (200 console entries / 50 page errors), and every URL in a
+diagnostic entry is replaced with `[url]` before it is returned — the page's
+own console output is never republished raw to an anonymous caller.
 
 Only register aliases whose content is intentionally public: anyone who can
 reach the service can render (and read the diagnostics of) every configured
@@ -408,8 +416,11 @@ for something the placement already says is not there:
 - **WebRTC UDP is disabled by a launch flag** — the one browser channel that
   never enters any HTTP layer: `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`
   (a regression test asserts a loopback STUN listener receives zero
-  packets). That is a flag, not the proxy; do not build a stronger claim on
-  it.
+  packets). **QUIC is disabled the same way** (`--disable-quic`): WebTransport
+  rides HTTP/3 and neither `context.route` nor `routeWebSocket` intercepts
+  it, so without the flag a rendered page could open a WebTransport session
+  to any public origin that the policy never sees. Both are flags, not the
+  proxy; do not build a stronger claim on them.
 - **The Chromium sandbox is on** (`chromiumSandbox: true`; Playwright's
   default is an unsandboxed browser), popups are closed as they open, a
   dead browser is relaunched automatically, and `timeout_ms` bounds the
@@ -420,6 +431,11 @@ for something the placement already says is not there:
   width and height are measured and the capture is clipped to the measured
   size, so a page that grows after the check cannot exceed the budget), and
   an unhandled rejection logs and exits so the supervisor restarts cleanly.
+  **One honest caveat:** the bound does **not** cover console/page-error
+  capture for authenticated jobs — those arrays grow with whatever the page
+  logs over the visit, bounded only by `timeout_ms`. The anonymous preview
+  jobs cap capture at collection (200 console entries / 50 page errors)
+  precisely because their trigger is unauthenticated.
   **The response cap bounds what a page may render, not transient fetch
   memory:** the proxy fetch buffers a body before it can be refused, so an
   honest 2 GiB `content-length` briefly costs ~2 GiB — and a body with no

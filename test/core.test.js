@@ -326,14 +326,20 @@ test('a dead browser is relaunched for the next job', async () => {
   await core.stop()
 })
 
-test('Chromium launches with the sandbox on and WebRTC UDP disabled', async () => {
+test('Chromium launches with the sandbox on, WebRTC UDP disabled, and QUIC disabled', async () => {
   const { core, fake } = await makeCore()
   await core.stop()
   assert.deepEqual(fake.calls.launch, [{
     chromiumSandbox: true,
     // R2-2: WebRTC is UDP and never enters the HTTP proxy; without this
     // flag a page can STUN-probe internal UDP services (127.0.0.1, LAN).
-    args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+    // QUIC carries WebTransport — the one browser channel besides WebSocket
+    // that neither context.route nor routeWebSocket intercepts; disabling it
+    // breaks WebTransport handshakes entirely (panel round 2, Ergo F5).
+    args: [
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--disable-quic',
+    ],
   }])
 })
 

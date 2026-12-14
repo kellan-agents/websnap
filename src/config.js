@@ -24,6 +24,9 @@ export function loadConfig(env) {
   if (previews !== null && env.ALLOW_PRIVATE_ADDRESSES === 'true') {
     throw new Error('WEBSNAP_PREVIEWS cannot be used with ALLOW_PRIVATE_ADDRESSES=true: anonymous preview renders must not be able to reach private addresses. Refusing to start.')
   }
+  if (previews !== null && concurrency < 2) {
+    throw new Error('WEBSNAP_PREVIEWS requires WEBSNAP_CONCURRENCY >= 2: at concurrency 1 a single anonymous preview render would hold the only render slot and delay every authenticated capture behind it (panel review, round 2 finding 1). Refusing to start.')
+  }
   return {
     port,
     token,

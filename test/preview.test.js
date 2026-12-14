@@ -581,6 +581,67 @@ test('preview endpoints: an admission 503 does not burn rate-limit tokens', asyn
   assert.equal(third.status, 200)
   await s.stop()
 })
+test('preview endpoints: diagnostics sanitize URLs out of console and page-error text', async () => {
+  const s = await startPreviewServer({
+    previewsRaw: PREVIEWS_ONE,
+    coreScreenshot: (req) => {
+      assert.equal(req.console, true)
+      return {
+        image: '',
+        console: [
+          { type: 'error', text: 'Failed to load https://a.example/x/final resource' },
+          { type: 'log', text: 'stack: at fn (wss://a.example/x/final:1:1)' },
+        ],
+        page_errors: ['Uncaught Error: boom at https://a.example/x/final:10:5'],
+        final_url: 'https://a.example/x/final',
+        http_status: 200,
+        status_text: 'OK',
+        elapsed_ms: 5,
+      }
+    },
+  })
+  const r = await get(s.base, '/preview/a.json')
+  assert.equal(r.status, 200)
+  const body = r.text
+  assert.ok(!body.includes('a.example'), 'no raw URLs may appear in diagnostics')
+  assert.ok(body.includes('[url]'), 'URLs are visibly replaced, not silently dropped')
+  assert.equal(r.json.console.length, 2)
+  assert.equal(r.json.page_errors.length, 1)
+  await s.stop()
+})
+
+test('preview endpoints: a live request for a key whose queued render was aborted still gets a response', async () => {
+  // Panel round 2 (Ergo F4): client A queues key K and disconnects; the
+  // entry is aborted but lingers in the in-flight table. A live client B
+  // asking for K must not attach to the doomed entry and hang — it must get
+  // a fresh render (or an error), never silence.
+  let releaseFirst
+  const s = await startPreviewServer({
+    previewsRaw: PREVIEWS_ONE,
+    limits: { maxConcurrent: 1, maxWaiting: 4, aliasMaxRenders: 100, globalMaxRenders: 100 },
+    coreScreenshot: (req, opts) => {
+      if (!releaseFirst) {
+        return new Promise((resolve) => { releaseFirst = () => resolve(Buffer.from('fakepng')) })
+      }
+      return Buffer.from('fakepng')
+    },
+  })
+  const first = get(s.base, '/preview/a.png?fresh=1&settle_ms=100')
+  await new Promise((r) => setTimeout(r, 50))
+  const doomed = rawGet(`${s.base}/preview/a.png?fresh=1&settle_ms=200`)
+  await new Promise((r) => setTimeout(r, 50))
+  doomed.destroy()
+  await new Promise((r) => setTimeout(r, 50))
+  // a LIVE client asks for the same key the aborted one queued
+  const live = get(s.base, '/preview/a.png?fresh=1&settle_ms=200')
+  await new Promise((r) => setTimeout(r, 50))
+  releaseFirst()
+  assert.equal((await first).status, 200)
+  const liveResult = await live
+  assert.ok(liveResult.status === 200 || liveResult.status === 503, `expected a response, got silence-risk ${liveResult.status}`)
+  assert.equal(liveResult.status, 200, 'the live client gets its own render')
+  await s.stop()
+})
 test('preview endpoints: diagnostics JSON reports status and console, capped, without URLs or image bytes', async () => {
   const s = await startPreviewServer({
     previewsRaw: PREVIEWS_ONE,

@@ -165,11 +165,23 @@ const DEFAULT_LIMITS = {
   globalMaxRenders: 18,
 }
 
-// Diagnostics caps: console/page-error entries are truncated and capped so a
-// chatty or hostile page cannot balloon an anonymous JSON response.
+// Diagnostics caps: console/page-error entries are sanitized, truncated and
+// capped so a chatty or hostile page cannot balloon an anonymous JSON
+// response — and so no URL the page logs (capability URLs, internal
+// addresses) is ever republished to an anonymous caller.
 const CONSOLE_MAX_ENTRIES = 50
 const PAGE_ERROR_MAX_ENTRIES = 20
 const ENTRY_MAX_CHARS = 400
+// Capture caps the preview service passes to the core: the same bounds,
+// applied at COLLECTION, so the arrays cannot grow unbounded in Node heap
+// either (panel round 2, Ergo F2).
+const CONSOLE_CAPTURE_MAX = 200
+const PAGE_ERROR_CAPTURE_MAX = 50
+
+// Every http(s)/wss URL in console text or page errors is replaced with
+// [url]: pageerror strings routinely carry the page's script URLs, and a
+// public page may log anything — diagnostics must not republish it raw.
+const DIAGNOSTIC_URL_RE = /\b(?:https?|wss?):\/\/[^\s'"`<>]+/g
 
 const PREVIEW_PATH_RE = /^\/preview\/([a-z0-9][a-z0-9-]{0,31})\.(png|json)$/
 
@@ -283,7 +295,7 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
 
   function startRender(alias, kind, opts, key) {
     const controller = new AbortController()
-    const entry = { refs: 0, controller, promise: null }
+    const entry = { refs: 0, controller, promise: null, key }
     entry.promise = (async () => {
       await acquireSlot()
       try {
@@ -316,6 +328,8 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
             quality: null,
             console: kind === 'json',
             html: false,
+            console_cap: CONSOLE_CAPTURE_MAX,
+            page_error_cap: PAGE_ERROR_CAPTURE_MAX,
           },
           { signal: controller.signal, policy: policies.get(alias) }
         )
@@ -334,8 +348,17 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
       entry.refs--
       if (entry.refs <= 0 && !res.writableEnded) {
         entry.controller.abort()
+        // The aborted entry can never produce a result for a future
+        // attacher: drop it from the in-flight table so a live request for
+        // the same key starts a fresh render instead of hanging on a doomed
+        // one (panel round 2, Ergo F4).
+        inFlight.delete(entry.key)
       }
     })
+  }
+
+  function sanitizeDiagnosticEntry(text) {
+    return clip(String(text).replace(DIAGNOSTIC_URL_RE, '[url]'), ENTRY_MAX_CHARS)
   }
 
   function buildDiagnostics(alias, opts, envelope) {
@@ -348,9 +371,9 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
       status_text: envelope.status_text ?? null,
       console: (envelope.console ?? []).slice(0, CONSOLE_MAX_ENTRIES).map((m) => ({
         type: m.type,
-        text: clip(m.text, ENTRY_MAX_CHARS),
+        text: sanitizeDiagnosticEntry(m.text),
       })),
-      page_errors: (envelope.page_errors ?? []).slice(0, PAGE_ERROR_MAX_ENTRIES).map((e) => clip(e, ENTRY_MAX_CHARS)),
+      page_errors: (envelope.page_errors ?? []).slice(0, PAGE_ERROR_MAX_ENTRIES).map(sanitizeDiagnosticEntry),
       elapsed_ms: envelope.elapsed_ms,
       rendered_at: new Date(now()).toISOString(),
     }
@@ -402,7 +425,12 @@ export function createPreviewService({ targets, basePolicy, core, limits = {}, n
       }
       return sendJson(res, 200, buildDiagnostics(alias, opts, result))
     } catch (err) {
-      if (err instanceof WebsnapError && err.code === 'cancelled') return // the client is already gone
+      if (err instanceof WebsnapError && err.code === 'cancelled') {
+        // Every client of this render is gone; if a socket is somehow still
+        // open, answer it — never leave a live client hanging (Ergo F4).
+        if (!res.destroyed) sendJson(res, 499, { error: 'cancelled', detail: null })
+        return
+      }
       const e = err instanceof WebsnapError ? err : new WebsnapError('internal', 500, null)
       // Retry-After comes from the error's internal detail; the body never
       // carries it — sanitized to the code alone.
