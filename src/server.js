@@ -87,7 +87,7 @@ export function createApp({ config, core, previewBasePolicy, previewLimits }) {
       if (!res.writableEnded) controller.abort()
     })
     const result = await core.screenshot(request, { signal: controller.signal })
-    if (request.console || request.html) {
+    if (request.console || request.html || request.network) {
       return sendJson(res, 200, result)
     }
     const contentType = request.format === 'jpeg'
@@ -128,7 +128,11 @@ export function createApp({ config, core, previewBasePolicy, previewLimits }) {
     handle(req, res).catch((err) => {
       const e = err instanceof WebsnapError ? err : new WebsnapError('internal', 500, null)
       if (!res.headersSent) {
-        sendJson(res, e.status, { error: e.code, detail: e.detail })
+        sendJson(res, e.status, {
+          error: e.code,
+          detail: e.detail,
+          ...(e.network && { network: e.network }),
+        })
       } else {
         // Bytes already went out; the best recovery is ending the stream.
         res.destroy()

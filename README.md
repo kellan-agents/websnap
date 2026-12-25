@@ -80,7 +80,8 @@ dark_mode?, wait_until? ("load"|"domcontentloaded"|"networkidle", default
 "load"), timeout_ms? (default 30000, max 360000), settle_ms? (default 0, max
 300000, must be < timeout_ms), format? ("png"|"jpeg"|"webp",
 default "png"), quality? (jpeg/webp only, integer 1–100, default 80;
-rejected for png — png is lossless), console? (bool), html? (bool)}`.
+rejected for png — png is lossless), console? (bool), html? (bool),
+network? (bool)}`.
 `device` and `viewport` are mutually exclusive; so are `selector` and
 `full_page`. Errors are JSON `{error, detail}`: 400 validation, 401 token,
 404 selector not found, 413 body over 16 KB, 499 job cancelled (client
@@ -166,6 +167,17 @@ curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
   -d '{"url": "https://example.com/", "html": true}' \
   "$WEBSNAP_URL/screenshot" -o shot-with-dom.json
 ```
+
+**Network log** — add `"network": true` to see why a page came out blank or
+blocked. The envelope gains `network: {entries, dropped}`, one entry per
+request and per redirect hop, in order: `method`, `url`, `type`, `redirect`,
+`status`, `ms` and `outcome`. Outcomes are `ok` (a response arrived, whatever
+its status), `redirected`, `blocked` (the address policy refused it, so it was
+never sent), `too_large`, `too_many_redirects`, `failed`, or `null` for a
+request still in flight at capture. A capture that fails returns the log beside
+the error. No headers or bodies are recorded, but URLs are complete, so tokens
+in query strings will appear. The log stops at 500 entries and counts the rest
+in `dropped`.
 
 ### `POST /pdf`
 

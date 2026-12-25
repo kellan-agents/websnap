@@ -1050,3 +1050,78 @@ test('preview: a console-flooding target is capped at capture and sanitized in d
   assert.ok(envelope.console.length >= 100, 'the flood fixture logs hundreds of entries before the cap')
   assert.ok(envelope.page_errors.length <= 50)
 })
+
+// Two ports on one host: `site` is allowed, `refused` is what the policy
+// blocks. `refused` counts hits, so "blocked" is checked at the target too.
+async function withNetworkSite(run) {
+  let refusedHits = 0
+  const listen = (handler) => new Promise((resolve) => {
+    const server = http.createServer(handler)
+    server.listen(0, '127.0.0.1', () => resolve(server))
+  })
+  const refused = await listen((req, res) => { refusedHits += 1; res.end('secret') })
+  const refusedUrl = `http://127.0.0.1:${refused.address().port}/internal`
+  const site = await listen((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      return res.end(`<!doctype html><link rel="icon" href="data:,"><img src="/missing.png"><img src="/hop"><img src="/leak"><img src="${refusedUrl}">`)
+    }
+    if (req.url === '/hop') return res.writeHead(302, { Location: '/end.png' }).end()
+    if (req.url === '/leak') return res.writeHead(302, { Location: refusedUrl }).end()
+    if (req.url === '/blocked-page') return res.writeHead(302, { Location: refusedUrl }).end()
+    if (req.url === '/end.png') return res.writeHead(200, { 'Content-Type': 'image/png' }).end()
+    res.writeHead(404).end()
+  })
+  const core = createCore({
+    policy: {
+      assertUrl: async (u) => {
+        if (u.startsWith(new URL(refusedUrl).origin)) throw new WebsnapError('blocked_address', 400, { url: u })
+      },
+    },
+  })
+  await core.start()
+  try {
+    await run({ core, base: `http://127.0.0.1:${site.address().port}`, refusedUrl, hits: () => refusedHits })
+  } finally {
+    await core.stop?.()
+    site.close()
+    refused.close()
+  }
+}
+
+test('network log: every request and redirect hop, with how each ended (issue #5)', async (t) => {
+  if (!(await probeChromium())) return t.skip('no usable Chromium — browser-gated test skipped')
+  await withNetworkSite(async ({ core, base, refusedUrl, hits }) => {
+    const { image, network } = await core.screenshot(shot({ url: `${base}/`, network: true, wait_until: 'networkidle' }))
+    assert.ok(image.length > 0)
+    assert.equal(network.dropped, 0)
+    const seen = network.entries.map((e) => [e.url.replace(base, ''), e.type, e.redirect, e.outcome, e.status])
+    const has = (row) => assert.ok(seen.some((r) => JSON.stringify(r) === JSON.stringify(row)), `${JSON.stringify(row)} not in ${JSON.stringify(seen)}`)
+    has(['/', 'document', false, 'ok', 200])
+    has(['/missing.png', 'image', false, 'ok', 404])
+    has(['/hop', 'image', false, 'redirected', 302])
+    has(['/end.png', 'image', true, 'ok', 200])
+    has(['/leak', 'image', false, 'redirected', 302])
+    has([refusedUrl, 'image', true, 'blocked', null])
+    has([refusedUrl, 'image', false, 'blocked', null])
+    assert.equal(hits(), 0, 'a blocked request must never reach its target')
+    assert.ok(network.entries.every((e) => e.outcome === null || e.ms >= 0))
+  })
+})
+
+test('network log: comes back with a failed capture, and only when asked for', async (t) => {
+  if (!(await probeChromium())) return t.skip('no usable Chromium — browser-gated test skipped')
+  await withNetworkSite(async ({ core, base, refusedUrl }) => {
+    await assert.rejects(core.screenshot(shot({ url: `${base}/blocked-page`, network: true })), (err) => {
+      assert.equal(err.code, 'blocked_address')
+      assert.deepEqual(err.network.entries.map((e) => [e.url, e.outcome]), [
+        [`${base}/blocked-page`, 'redirected'],
+        [refusedUrl, 'blocked'],
+      ])
+      return true
+    })
+    await assert.rejects(core.screenshot(shot({ url: `${base}/blocked-page` })), (err) => err.network === null)
+    const plain = await core.screenshot(shot({ url: `${base}/`, console: true }))
+    assert.ok(!('network' in plain))
+  })
+})

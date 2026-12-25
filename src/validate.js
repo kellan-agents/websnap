@@ -83,7 +83,7 @@ export function parseScreenshotBody(raw) {
   const unknown = rejectUnknownKeys(raw, new Set([
   'url', 'device', 'viewport', 'full_page', 'selector', 'dark_mode',
     'wait_until', 'timeout_ms', 'settle_ms', 'format', 'quality', 'console',
-    'html',
+    'html', 'network',
   ]))
   if (unknown !== null) return fail(unknown, 'unknown_field')
 
@@ -130,9 +130,12 @@ export function parseScreenshotBody(raw) {
   const html = raw.html === undefined ? false : raw.html
   if (typeof html !== 'boolean') return fail('html')
 
+  const network = raw.network === undefined ? false : raw.network
+  if (typeof network !== 'boolean') return fail('network')
+
   return {
     ok: true,
-    req: { url, device, viewport, full_page, selector, dark_mode, wait_until, timeout_ms, settle_ms, format, quality, console: console_, html },
+    req: { url, device, viewport, full_page, selector, dark_mode, wait_until, timeout_ms, settle_ms, format, quality, console: console_, html, network },
   }
 }
 

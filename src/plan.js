@@ -39,6 +39,7 @@ export function buildShotPlan(req) {
     screenshotOptions,
     selector: req.selector,
     settleMs: req.settle_ms,
+    captureNetwork: req.network ?? false,
     captureConsole: req.console,
     captureHtml: req.html,
     // Capture caps: null means uncaptured-length (every authenticated job);

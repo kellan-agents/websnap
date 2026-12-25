@@ -27,6 +27,44 @@ const MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 // Launch-and-close probe: returns the Chromium version, or null when no
 // usable browser exists on this host. Cached module-level so repeated
 // browser-gated checks do not relaunch.
+// One network log per capture. Bounded, because the page decides how many
+// requests it makes and how long their URLs are.
+const NETWORK_MAX_ENTRIES = 500
+const NETWORK_MAX_URL = 2048
+
+function createNetworkLog() {
+  const entries = []
+  let dropped = 0
+  return {
+    // Starts an entry; the returned function fills in how it ended. Recorded
+    // when the request starts, so one still in flight at capture shows up
+    // with a null outcome instead of not at all.
+    start({ method, url, type, redirect = false }) {
+      if (entries.length >= NETWORK_MAX_ENTRIES) {
+        dropped += 1
+        return () => {}
+      }
+      const startedAt = Date.now()
+      const entry = {
+        method,
+        url: url.length > NETWORK_MAX_URL ? `${url.slice(0, NETWORK_MAX_URL)}…` : url,
+        type,
+        redirect,
+        outcome: null,
+        status: null,
+        ms: null,
+      }
+      entries.push(entry)
+      return (outcome, status = null) => {
+        if (entry.outcome !== null) return
+        Object.assign(entry, { outcome, status, ms: Date.now() - startedAt })
+      }
+    },
+    // A copy: requests may still be finishing when the capture is sent.
+    snapshot: () => ({ entries: entries.map((e) => ({ ...e })), dropped }),
+  }
+}
+
 export function probeChromium() {
   if (probePromise === null) {
     probePromise = (async () => {
@@ -211,6 +249,13 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
           }
           const isMainFrame = mainPage !== null && requestFrame === mainPage.mainFrame()
           const isNavigation = request.isNavigationRequest() && isMainFrame
+          let logged = () => {}
+          const logStart = (hopUrl, hopMethod, redirect) => {
+            if (!guards.network) return
+            logged = guards.network.start({
+              method: hopMethod, url: hopUrl, type: request.resourceType(), redirect,
+            })
+          }
           const recordBlocked = (blockedUrl) => {
             if (isNavigation) guards.blocked.push(blockedUrl)
           }
@@ -224,12 +269,14 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
           headers['accept-encoding'] = 'identity'
           let postData = request.postDataBuffer() ?? undefined
         try {
+          logStart(url, method, false)
           try {
             // The method rides along so a policy can refuse non-GET/HEAD
             // requests (the preview confinement policy does); the address
             // policy ignores it.
             await policy.assertUrl(url, { method })
           } catch {
+            logged('blocked')
             recordBlocked(url)
             await safeAbort()
             return
@@ -250,11 +297,13 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
               // compression amplifier is a documented memory residual.
               const declared = Number(response.headers()['content-length'])
               if (Number.isInteger(declared) && declared > MAX_RESPONSE_BYTES) {
+                logged('too_large', status)
                 await safeAbort()
                 await response.dispose?.()
                 return
               }
               if (isNavigation) guards.landingUrl = url
+              logged('ok', status)
               // R4-H: the buffered body is freed even if fulfillment
               // fails — a throw here must not leak it.
               try {
@@ -272,10 +321,12 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
             {
               const declared = Number(response.headers()['content-length'])
               if (Number.isInteger(declared) && declared > MAX_RESPONSE_BYTES) {
+                logged('too_large', status)
                 await safeAbort()
                 return
               }
             }
+            logged(hop >= 10 ? 'too_many_redirects' : 'redirected', status)
             if (hop >= 10) {
               // A chain longer than we will follow: refuse rather than let
               // Chromium follow the rest below interception.
@@ -300,9 +351,11 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
             if (crossOrigin) {
               for (const h of ['authorization', 'cookie', 'proxy-authorization']) delete hopHeaders[h]
             }
+            logStart(next, hopMethod, true)
             try {
               await policy.assertUrl(next, { method: hopMethod })
             } catch {
+              logged('blocked')
               recordBlocked(next)
               await safeAbort()
               return
@@ -316,6 +369,7 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
         } catch {
           // A fetch failure on an allowed URL (unreachable, TLS): abort so
           // the page sees a failed request; goto maps it to 502.
+          logged('failed')
           await safeAbort()
         }
         } catch {
@@ -332,12 +386,15 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
       // so a refused ws:// or wss:// address is closed locally (code 1008)
       // and never reaches its server. Allowed targets relay transparently.
       await context.routeWebSocket('**', async (ws) => {
+        const logged = guards.network?.start({ method: 'GET', url: ws.url(), type: 'websocket' })
         try {
           await policy.assertUrl(ws.url())
         } catch {
+          logged?.('blocked')
           await ws.close({ code: 1008, reason: 'blocked by address policy' })
           return
         }
+        logged?.('ok') // allowed and relayed; its own status is not visible here
         await ws.connectToServer()
       })
     }
@@ -437,12 +494,17 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
   async function screenshotJob(req, signal, jobPolicy) {
     const plan = buildShotPlan(req)
     const startedAt = Date.now()
-    const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
+    const guards = {
+      blocked: [],
+      fetchTimeoutMs: req.timeout_ms,
+      network: plan.captureNetwork ? createNetworkLog() : null,
+    }
     // Context setup sits INSIDE the bounded window: a hung launch or context
     // creation is cut off by the same deadline as everything else (R2-10).
     // The work owns its context lifecycle: if the deadline settles first,
     // the outer finally has already run, so anything the abandoned work
     // resolves late must be torn down by the work itself (R3-5).
+    try {
     return await runBounded(req, signal, async (state) => {
       let created
       try {
@@ -578,7 +640,7 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
 
       await assertLandingUrl(page, guards, jobPolicy)
 
-      if (!plan.captureConsole && !plan.captureHtml) {
+      if (!plan.captureConsole && !plan.captureHtml && !plan.captureNetwork) {
         return image
       }
       // The DOM is read after the post-capture landing check, so the html
@@ -610,11 +672,16 @@ export function createCore({ chromium, policy: policyDefault, concurrency = 1 } 
           throw new WebsnapError('capture_failed', 502, null)
         }
       }
+      if (guards.network) envelope.network = guards.network.snapshot()
       return envelope
       } finally {
         await context.close().catch(() => {})
       }
     })
+    } catch (err) {
+      if (guards.network && err instanceof WebsnapError) err.network = guards.network.snapshot()
+      throw err
+    }
   }
 
   async function pdfJob(req, signal) {
