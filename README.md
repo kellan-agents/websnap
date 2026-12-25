@@ -161,6 +161,13 @@ beside the image, in the same JSON envelope shape as `console: true`
 `console` stays `null` unless you also ask for it). Opt in per capture — a
 large page means a large reply:
 
+```bash
+curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com/", "html": true}' \
+  "$WEBSNAP_URL/screenshot" -o shot-with-dom.json
+```
+
 **Network log** — add `"network": true` to see why a page came out blank or
 blocked. The envelope gains `network: {entries, dropped}`, one entry per
 request and per redirect hop, in order: `method`, `url`, `type`, `redirect`,
@@ -171,13 +178,6 @@ request still in flight at capture. A capture that fails returns the log beside
 the error. No headers or bodies are recorded, but URLs are complete, so tokens
 in query strings will appear. The log stops at 500 entries and counts the rest
 in `dropped`.
-
-```bash
-curl -sS -H "Authorization: Bearer $WEBSNAP_TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"url": "https://example.com/", "html": true}' \
-  "$WEBSNAP_URL/screenshot" -o shot-with-dom.json
-```
 
 ### `POST /pdf`
 
