@@ -84,6 +84,7 @@ test('screenshot minimal body normalizes with all defaults', () => {
       quality: null,
       console: false,
       html: false,
+      network: false,
     },
   })
 })
@@ -161,7 +162,7 @@ test('screenshot explicit values round-trip', () => {
   }
   const { ok, req } = parseScreenshotBody(body)
   assert.equal(ok, true)
-  assert.deepEqual(req, { url, device: 'iPhone 15', viewport: null, full_page: true, selector: null, dark_mode: true, wait_until: 'networkidle', timeout_ms: 5000, settle_ms: 4000, format: 'jpeg', quality: 75, console: true, html: false })
+  assert.deepEqual(req, { url, device: 'iPhone 15', viewport: null, full_page: true, selector: null, dark_mode: true, wait_until: 'networkidle', timeout_ms: 5000, settle_ms: 4000, format: 'jpeg', quality: 75, console: true, html: false, network: false })
 })
 
 test('screenshot viewport normalizes optional fields', () => {
@@ -272,4 +273,10 @@ test('readJsonBody default limit is 16384 bytes', async () => {
     code: 'body_too_large',
     detailCheck: (err) => assert.equal(err.detail.limit_bytes, 16384),
   })
+})
+
+test('network must be a boolean, and is a screenshot option only', () => {
+  assert.equal(parseScreenshotBody({ url: 'https://example.com', network: true }).req.network, true)
+  assert.equal(parseScreenshotBody({ url: 'https://example.com', network: 'yes' }).field, 'network')
+  assert.equal(parsePdfBody({ url: 'https://example.com', network: true }).code, 'unknown_field')
 })

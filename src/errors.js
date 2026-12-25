@@ -5,5 +5,8 @@ export class WebsnapError extends Error {
     this.code = code
     this.status = status
     this.detail = detail
+    // The network log of a failed capture that asked for one: why a page
+    // would not load is exactly what the log is for.
+    this.network = null
   }
 }
